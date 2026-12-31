@@ -1,6 +1,6 @@
 //! 纯 std TCP/HTTP 1.1 客户端：向局域网对端节点推送消息、剪贴板、文件流与健康探测。
 
-use crate::protocol::{generate_id, now_secs, parse_json, PeerInfo, TextMessage};
+use crate::protocol::{generate_id, json_escape, now_secs, parse_json, PeerInfo, TextMessage};
 use std::fs::File;
 use std::io::{Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
@@ -121,6 +121,48 @@ pub fn push_clipboard_to_peer(
     push_message_with_options(peer, &msg, token, sender_port, manual)
 }
 
+/// 通知对端删除（撤回）指定消息：`POST /api/messages/delete`。
+/// 用于「我发出的消息」被撤回时，把对方的本地记录一并移除。
+pub fn push_message_delete(
+    peer: &PeerInfo,
+    msg_id: &str,
+    token: Option<&str>,
+) -> Result<(), String> {
+    let body = format!("{{\"id\":{}}}", json_escape(msg_id));
+    let mut stream = connect_with_timeout(&peer.ip, peer.http_port, IO_TIMEOUT)?;
+    let mut req = format!(
+        "POST /api/messages/delete HTTP/1.1\r\n\
+         Host: {}\r\n\
+         Content-Type: application/json; charset=utf-8\r\n\
+         Content-Length: {}\r\n\
+         Connection: close\r\n",
+        peer.endpoint(),
+        body.len()
+    );
+    if let Some(tok) = token {
+        if !tok.is_empty() {
+            req.push_str(&format!("X-LanDrop-Token: {tok}\r\n"));
+        }
+    }
+    req.push_str("\r\n");
+    stream
+        .write_all(req.as_bytes())
+        .and_then(|_| stream.write_all(body.as_bytes()))
+        .and_then(|_| stream.flush())
+        .map_err(|e| format!("failed to send message delete to {}: {e}", peer.endpoint()))?;
+
+    let (status, resp_body) = read_http_response(&mut stream)?;
+    if (200..300).contains(&status) {
+        Ok(())
+    } else {
+        let text = String::from_utf8_lossy(&resp_body);
+        Err(format!(
+            "peer {} returned HTTP {status}: {text}",
+            peer.endpoint()
+        ))
+    }
+}
+
 /// 以 64 KB 分块流式上传文件到对端 `POST /api/files/upload`，返回响应体文本。
 pub fn push_file_to_peer(
     peer: &PeerInfo,
@@ -199,6 +241,103 @@ pub fn push_file_to_peer(
         Ok(text)
     } else {
         Err(format!("peer {} upload failed HTTP {status}: {text}", peer.endpoint()))
+    }
+}
+
+/// 轻量存活探测：以很短超时请求 `GET /api/health`，用于周期刷新节点在线/离线状态。
+/// 与 [`probe_peer_health`] 不同，这里不解析完整信息，也不会等待 30 秒，避免拖慢状态刷新。
+pub fn probe_peer_alive(ip: &str, port: u16) -> bool {
+    let trimmed = ip.trim();
+    let addr = if let Ok(parsed) = trimmed.parse::<IpAddr>() {
+        SocketAddr::new(parsed, port)
+    } else {
+        match (trimmed, port).to_socket_addrs() {
+            Ok(mut it) => match it.next() {
+                Some(a) => a,
+                None => return false,
+            },
+            Err(_) => return false,
+        }
+    };
+    let timeout = Duration::from_millis(1200);
+    let mut stream = match TcpStream::connect_timeout(&addr, timeout) {
+        Ok(s) => s,
+        Err(_) => return false,
+    };
+    let _ = stream.set_read_timeout(Some(timeout));
+    let _ = stream.set_write_timeout(Some(timeout));
+    let _ = stream.set_nodelay(true);
+    let req = format!(
+        "GET /api/health HTTP/1.0\r\nHost: {addr}\r\nAccept: application/json\r\nConnection: close\r\n\r\n"
+    );
+    if stream.write_all(req.as_bytes()).is_err() || stream.flush().is_err() {
+        return false;
+    }
+    let mut buf = [0u8; 1024];
+    let mut total = 0usize;
+    loop {
+        match stream.read(&mut buf[total..]) {
+            Ok(0) => break,
+            Ok(n) => {
+                total += n;
+                if total == buf.len() {
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    let text = String::from_utf8_lossy(&buf[..total]);
+    text.contains("\"ok\":true") && text.contains("\"proto\":\"landrop/")
+}
+
+/// 退出前通知对端本机即将离线：`POST /api/peers/bye`。
+/// 使用较短超时（连接/读写各约 1.2 秒），避免对方已关机时拖慢本机退出。
+pub fn notify_peer_offline(
+    peer: &PeerInfo,
+    device_id: &str,
+    token: Option<&str>,
+) -> Result<(), String> {
+    let addr = match format!("{}:{}", peer.ip.trim(), peer.http_port).parse::<SocketAddr>() {
+        Ok(a) => a,
+        Err(e) => return Err(format!("invalid peer address: {e}")),
+    };
+    let timeout = Duration::from_millis(1200);
+    let mut stream =
+        TcpStream::connect_timeout(&addr, timeout).map_err(|e| format!("connect failed: {e}"))?;
+    let _ = stream.set_read_timeout(Some(timeout));
+    let _ = stream.set_write_timeout(Some(timeout));
+    let _ = stream.set_nodelay(true);
+    let body = format!("{{\"device_id\":{}}}", json_escape(device_id));
+    let mut req = format!(
+        "POST /api/peers/bye HTTP/1.1\r\n\
+         Host: {}\r\n\
+         Content-Type: application/json; charset=utf-8\r\n\
+         Content-Length: {}\r\n\
+         Connection: close\r\n",
+        peer.endpoint(),
+        body.len()
+    );
+    if let Some(tok) = token {
+        if !tok.is_empty() {
+            req.push_str(&format!("X-LanDrop-Token: {tok}\r\n"));
+        }
+    }
+    req.push_str("\r\n");
+    stream
+        .write_all(req.as_bytes())
+        .and_then(|_| stream.write_all(body.as_bytes()))
+        .and_then(|_| stream.flush())
+        .map_err(|e| format!("failed to send bye to {}: {e}", peer.endpoint()))?;
+    let (status, resp_body) = read_http_response(&mut stream)?;
+    if (200..300).contains(&status) {
+        Ok(())
+    } else {
+        let text = String::from_utf8_lossy(&resp_body);
+        Err(format!(
+            "peer {} bye HTTP {status}: {text}",
+            peer.endpoint()
+        ))
     }
 }
 

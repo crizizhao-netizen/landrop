@@ -133,6 +133,25 @@ impl DiscoveryService {
         Ok(vec![recv_handle, bcast_handle])
     }
 
+    /// 手动或探测更新某个节点的在线状态；状态发生变化返回 `true`。
+    /// `online = true` 同时刷新 `last_seen`。
+    pub fn set_peer_online(&self, device_id: &str, online: bool) -> bool {
+        let mut map = self.peers.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(peer) = map.get_mut(device_id) else {
+            return false;
+        };
+        let now = now_secs();
+        if online {
+            peer.last_seen = now;
+        }
+        if peer.online != online {
+            peer.online = online;
+            true
+        } else {
+            false
+        }
+    }
+
     /// 返回所有已知节点（在线优先，其次按名称不区分大小写排序）。
     pub fn list_peers(&self) -> Vec<PeerInfo> {
         let mut list: Vec<PeerInfo> = self
@@ -390,5 +409,27 @@ mod tests {
 
         // Second prune reports no change
         assert!(!svc.prune_offline());
+    }
+
+    #[test]
+    fn set_peer_online_toggles_and_reports_changes() {
+        let svc = DiscoveryService::new(test_config());
+        let peer = svc
+            .add_manual_peer("192.168.1.30", 18080, Some("Gamma".to_string()))
+            .unwrap();
+
+        // 手动节点默认在线；标记离线应产生一次变化
+        assert!(svc.set_peer_online(&peer.device_id, false));
+        assert!(!svc.find_peer(&peer.device_id).unwrap().online);
+        // 重复标记离线不再报告变化
+        assert!(!svc.set_peer_online(&peer.device_id, false));
+        // 恢复在线并刷新 last_seen
+        let before = svc.find_peer(&peer.device_id).unwrap().last_seen;
+        assert!(svc.set_peer_online(&peer.device_id, true));
+        let after = svc.find_peer(&peer.device_id).unwrap();
+        assert!(after.online);
+        assert!(after.last_seen >= before);
+        // 未知节点 / 本机 ID 不产生变化
+        assert!(!svc.set_peer_online("node_not_exist", false));
     }
 }

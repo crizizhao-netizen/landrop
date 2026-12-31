@@ -745,7 +745,7 @@ fn embedded_web_ui_is_served_from_single_binary() {
     // 说明：`clipboard` 事件与 `message` 事件携带同一份消息体，新版前端只订阅 `message`
     // 以避免同一条剪贴板消息被渲染两次。
     let js_text = js.text();
-    for evt in ["peer_update", "peers", "message", "file_ready", "file_deleted", "config_change"] {
+    for evt in ["peer_update", "peers", "message", "file_ready", "file_deleted", "config_change", "message_deleted", "messages_cleared"] {
         assert!(
             js_text.contains(&format!("addEventListener('{evt}'")),
             "前端未订阅后端会发布的事件 {evt}"
@@ -757,7 +757,8 @@ fn embedded_web_ui_is_served_from_single_binary() {
         "conv-list", "messages-feed", "message-input", "send-message-btn", "file-input",
         "drop-overlay", "auth-modal", "pin-input", "clipboard-toggle", "push-clipboard-btn",
         "manual-peer-form", "toast-container", "chat-title", "chat-avatar",
-        "exit-app-btn", "exit-overlay",
+        "exit-app-btn", "exit-overlay", "clear-conv-btn", "send-image-btn", "image-input",
+        "image-viewer", "viewer-img", "viewer-close-btn", "viewer-download",
     ] {
         assert!(html.contains(&format!("id=\"{id}\"")), "index.html 缺少元素 id={id}");
         assert!(js_text.contains(&format!("'{id}'")), "app.js 未引用元素 id={id}");
@@ -766,8 +767,12 @@ fn embedded_web_ui_is_served_from_single_binary() {
     assert!(js_text.contains("/api/files/upload"), "前端缺少文件上传调用");
     assert!(js_text.contains("X-Landrop-Token"), "前端缺少鉴权头部");
     assert!(js_text.contains("/download"), "前端缺少文件下载链接");
+    assert!(js_text.contains("/raw"), "前端缺少图片内联预览地址");
     assert!(js_text.contains("/api/shutdown"), "前端缺少退出程序接口调用");
     assert!(js_text.contains("to_id"), "前端未使用文件定向标记 to_id");
+    assert!(js_text.contains("data-del-msg"), "前端缺少消息删除按钮");
+    assert!(js_text.contains("data-preview-file"), "前端缺少图片预览触发");
+    assert!(js_text.contains("/api/messages/clear"), "前端缺少清空会话接口调用");
 
     let unknown = http(a.port, "GET", "/definitely-not-exist", &[], &[]);
     assert_eq!(unknown.status, 404);
@@ -1039,4 +1044,220 @@ fn shutdown_endpoint_sets_runtime_flag_and_is_idempotent() {
 
     // 复位，避免影响同进程内其它用例
     landrop::runtime::reset_shutdown();
+}
+
+// ===================== 9. 消息删除 / 撤回 / 清空 =====================
+
+fn post_text(port: u16, content: &str, to_id: &str) -> String {
+    let payload = format!(
+        r#"{{"content":"{}","to_id":"{}","kind":"text"}}"#,
+        content.replace('"', "\\\""),
+        to_id
+    );
+    let resp = post_json(port, "/api/messages", &payload);
+    assert_eq!(resp.status, 200, "send message failed: {}", resp.text());
+    parse_json(&resp.text())
+        .expect("message json")
+        .get("message")
+        .and_then(|m| m.get("id"))
+        .and_then(|v| v.as_str())
+        .expect("message id")
+        .to_string()
+}
+
+#[test]
+fn message_delete_recalls_on_peer_and_received_delete_is_local_only() {
+    let a = Node::start("a", |_| {});
+    let b = Node::start("b", |_| {});
+    link_peer(&a, &b);
+    let rx_b = b.state.events.subscribe();
+
+    // A 发到群聊，B 应收到
+    let msg_id = post_text(a.port, "待撤回消息", "all");
+    assert!(wait_until(Duration::from_secs(3), || {
+        b.state.storage.list_messages().iter().any(|m| m.id == msg_id)
+    }));
+
+    // A 撤回：本机立即删除，并通知 B 同步删除
+    let del = http(a.port, "DELETE", &format!("/api/messages/{msg_id}"), &[], &[]);
+    assert_eq!(del.status, 200, "{}", del.text());
+    assert!(del.text().contains("\"deleted\":true"), "{}", del.text());
+    assert!(del.text().contains("\"recall_targets\":1"), "{}", del.text());
+    assert!(a.state.storage.list_messages().iter().all(|m| m.id != msg_id));
+
+    let ev = recv_event(&rx_b, "message_deleted", Duration::from_secs(5));
+    assert!(ev.data.contains(&msg_id), "{}", ev.data);
+    assert!(wait_until(Duration::from_secs(3), || {
+        b.state.storage.list_messages().iter().all(|m| m.id != msg_id)
+    }));
+
+    // 删除不存在的消息保持幂等
+    let again = http(a.port, "DELETE", &format!("/api/messages/{msg_id}"), &[], &[]);
+    assert_eq!(again.status, 200);
+    assert!(again.text().contains("\"deleted\":false"), "{}", again.text());
+
+    // B 删除「A 发来的消息」只清本机，不回头影响 A
+    let msg2 = post_text(a.port, "对方发来的消息", "all");
+    assert!(wait_until(Duration::from_secs(3), || {
+        b.state.storage.list_messages().iter().any(|m| m.id == msg2)
+    }));
+    let del_b = http(b.port, "DELETE", &format!("/api/messages/{msg2}"), &[], &[]);
+    assert_eq!(del_b.status, 200, "{}", del_b.text());
+    assert!(b.state.storage.list_messages().iter().all(|m| m.id != msg2));
+    assert!(
+        a.state.storage.list_messages().iter().any(|m| m.id == msg2),
+        "对方删除不应影响发送方本机记录"
+    );
+}
+
+#[test]
+fn clear_messages_only_clears_target_conversation_locally() {
+    let a = Node::start("a", |_| {});
+    let b = Node::start("b", |_| {});
+    let peer_id = link_peer(&a, &b);
+    let rx_a = a.state.events.subscribe();
+
+    let _group_id = post_text(a.port, "群聊消息", "all");
+    let _private_id = post_text(a.port, "私聊消息", &peer_id);
+    assert_eq!(a.state.storage.list_messages().len(), 2);
+
+    // 清空群聊：只删群消息，私聊保留
+    let resp = post_json(a.port, "/api/messages/clear", r#"{"to_id":"all"}"#);
+    assert_eq!(resp.status, 200, "{}", resp.text());
+    assert!(resp.text().contains("\"cleared\":1"), "{}", resp.text());
+    let left = a.state.storage.list_messages();
+    assert_eq!(left.len(), 1);
+    assert_eq!(left[0].to_id, peer_id);
+    let ev = recv_event(&rx_a, "messages_cleared", Duration::from_secs(5));
+    assert!(ev.data.contains("\"to_id\":\"all\""), "{}", ev.data);
+
+    // 清空私聊：只删双方之间的私聊消息
+    let resp2 = post_json(a.port, "/api/messages/clear", &format!(r#"{{"to_id":"{peer_id}"}}"#));
+    assert_eq!(resp2.status, 200, "{}", resp2.text());
+    assert!(resp2.text().contains("\"cleared\":1"), "{}", resp2.text());
+    assert!(a.state.storage.list_messages().is_empty());
+
+    // 对方 B 的记录不受 A 清空操作影响
+    assert!(
+        wait_until(Duration::from_secs(3), || b.state.storage.list_messages().len() == 2),
+        "B 应保留自己的历史记录"
+    );
+
+    // 空会话清空返回 0，不报错
+    let resp3 = post_json(a.port, "/api/messages/clear", r#"{"to_id":"all"}"#);
+    assert_eq!(resp3.status, 200);
+    assert!(resp3.text().contains("\"cleared\":0"), "{}", resp3.text());
+}
+
+// ===================== 10. 图片内联预览 =====================
+
+#[test]
+fn image_raw_preview_is_inline_and_non_images_are_rejected() {
+    let a = Node::start("a", |_| {});
+
+    let png: &[u8] = b"\x89PNG\r\n\x1a\nfake-image-bytes-for-preview";
+    let up = http(
+        a.port,
+        "POST",
+        "/api/files/upload",
+        &[("X-Filename", "photo.png"), ("X-From-Id", "node-a"), ("X-From-Name", "A")],
+        png,
+    );
+    assert_eq!(up.status, 200, "{}", up.text());
+    let meta = parse_json(&up.text()).expect("file meta json");
+    let id = meta.get("id").and_then(|v| v.as_str()).expect("file id").to_string();
+    assert_eq!(meta.get("mime").and_then(|v| v.as_str()), Some("image/png"));
+
+    let raw = http(a.port, "GET", &format!("/api/files/{id}/raw"), &[], &[]);
+    assert_eq!(raw.status, 200, "{}", raw.text());
+    let raw_head = raw.headers.to_ascii_lowercase();
+    assert!(raw_head.contains("content-type: image/png"), "{}", raw.headers);
+    assert!(raw_head.contains("content-disposition: inline"), "{}", raw.headers);
+    assert!(raw_head.contains("content-security-policy:"), "{}", raw.headers);
+    assert!(raw_head.contains("sandbox"), "{}", raw.headers);
+    assert_eq!(raw.body, png);
+
+    // 下载接口仍为附件形式
+    let dl = http(a.port, "GET", &format!("/api/files/{id}/download"), &[], &[]);
+    assert_eq!(dl.status, 200);
+    assert!(
+        dl.headers.to_ascii_lowercase().contains("content-disposition: attachment"),
+        "{}",
+        dl.headers
+    );
+
+    // 非图片类型（含 SVG）不允许内联预览
+    for (name, body) in [("note.txt", &b"hello"[..]), ("vec.svg", &b"<svg></svg>"[..])] {
+        let up2 = http(a.port, "POST", "/api/files/upload", &[("X-Filename", name)], body);
+        assert_eq!(up2.status, 200, "{}", up2.text());
+        let id2 = parse_json(&up2.text())
+            .unwrap()
+            .get("id")
+            .and_then(|v| v.as_str())
+            .unwrap()
+            .to_string();
+        let raw2 = http(a.port, "GET", &format!("/api/files/{id2}/raw"), &[], &[]);
+        assert_eq!(raw2.status, 415, "{name}: {}", raw2.text());
+        assert!(raw2.text().contains("only raster images"), "{}", raw2.text());
+    }
+}
+
+// ===================== 11. 在线 / 离线状态刷新 =====================
+
+#[test]
+fn peer_presence_bye_marks_offline_and_inbound_restores_online() {
+    let a = Node::start("a", |_| {});
+    let b = Node::start("b", |_| {});
+    let peer_id = link_peer(&a, &b);
+    assert!(a.state.discovery.find_peer(&peer_id).unwrap().online);
+
+    // 轻量存活探测：运行中的节点为 true，未监听端口为 false
+    assert!(transfer::probe_peer_alive("127.0.0.1", b.port));
+    let closed_port = {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap().port()
+    };
+    assert!(!transfer::probe_peer_alive("127.0.0.1", closed_port));
+
+    // B 正常退出前通知 A：A 立即标记 B 离线并推送 peer_update
+    let rx_a = a.state.events.subscribe();
+    let bye = post_json(
+        a.port,
+        "/api/peers/bye",
+        &format!(r#"{{"device_id":"{}"}}"#, b.device_id()),
+    );
+    assert_eq!(bye.status, 200, "{}", bye.text());
+    assert!(bye.text().contains("\"offline\":true"), "{}", bye.text());
+    assert!(!a.state.discovery.find_peer(&peer_id).unwrap().online);
+    let ev = recv_event(&rx_a, "peer_update", Duration::from_secs(5));
+    assert!(ev.data.contains("\"online\":false"), "{}", ev.data);
+
+    // 重复 bye 幂等
+    let bye2 = post_json(
+        a.port,
+        "/api/peers/bye",
+        &format!(r#"{{"device_id":"{}"}}"#, b.device_id()),
+    );
+    assert_eq!(bye2.status, 200);
+    assert!(bye2.text().contains("\"offline\":false"), "{}", bye2.text());
+
+    // 未知节点 bye 不应报错
+    let bye3 = post_json(a.port, "/api/peers/bye", r#"{"device_id":"node-not-exist"}"#);
+    assert_eq!(bye3.status, 200);
+
+    // B 先登记 A，再发消息给 A：A 收到入站请求后把 B 恢复为在线并推送 peer_update
+    link_peer(&b, &a);
+    let rx_a2 = a.state.events.subscribe();
+    let msg = post_json(
+        b.port,
+        "/api/messages",
+        &format!(
+            r#"{{"content":"我回来了","to_id":"{}","kind":"text"}}"#,
+            a.device_id()
+        ),
+    );
+    assert_eq!(msg.status, 200, "{}", msg.text());
+    let ev2 = recv_event(&rx_a2, "peer_update", Duration::from_secs(5));
+    assert!(ev2.data.contains("\"online\":true"), "{}", ev2.data);
+    assert!(a.state.discovery.find_peer(&peer_id).unwrap().online);
 }

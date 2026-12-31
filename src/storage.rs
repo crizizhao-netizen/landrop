@@ -271,6 +271,59 @@ impl Storage {
         inner.latest_clipboard.clone()
     }
 
+    /// 删除一条消息记录（仅内存历史，不涉及文件）。返回被删除的消息（不存在则为 None）。
+    /// 若删除的是最新剪贴板记录，会同步回退到上一条剪贴板消息，避免 `/api/clipboard/current` 返回已删内容。
+    pub fn delete_message(&self, id: &str) -> Option<TextMessage> {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let pos = inner.messages.iter().position(|m| m.id == id)?;
+        let removed = inner.messages.remove(pos)?;
+        if removed.kind == "clipboard" {
+            inner.latest_clipboard = inner
+                .messages
+                .iter()
+                .rev()
+                .find(|m| m.kind == "clipboard")
+                .cloned();
+        }
+        Some(removed)
+    }
+
+    /// 清空某个会话的消息记录（仅本机内存历史）：`conv_id` 为空或 `all` 表示群聊，
+    /// 否则为与某台设备的私聊。返回被清理的消息 ID 列表。
+    pub fn clear_messages(&self, conv_id: &str, my_id: &str) -> Vec<String> {
+        let group = conv_id.trim().is_empty() || conv_id == "all";
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut removed_ids = Vec::new();
+        let mut removed_clipboard = false;
+        inner.messages.retain(|m| {
+            let to = m.to_id.trim();
+            let in_conv = if group {
+                to.is_empty() || to == "all"
+            } else {
+                (m.from_id == my_id && to == conv_id)
+                    || (m.from_id == conv_id && to == my_id)
+            };
+            if in_conv {
+                removed_ids.push(m.id.clone());
+                if m.kind == "clipboard" {
+                    removed_clipboard = true;
+                }
+                false
+            } else {
+                true
+            }
+        });
+        if removed_clipboard {
+            inner.latest_clipboard = inner
+                .messages
+                .iter()
+                .rev()
+                .find(|m| m.kind == "clipboard")
+                .cloned();
+        }
+        removed_ids
+    }
+
     /// 流式接收文件并写入 `.part` 临时文件，同步计算 SHA-256 校验，通过后原子重命名。
     pub fn save_stream<R: Read>(
         &self,
@@ -698,6 +751,63 @@ mod tests {
         assert!(storage.get_file(&m2.id).is_none());
 
         assert!(!storage.delete_file("nonexistent", true).unwrap());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn delete_message_returns_removed_and_falls_back_latest_clipboard() {
+        let dir = make_temp_dir("delmsg");
+        let storage = Storage::new(dir.clone(), 10, 1024);
+        storage.add_message(make_msg("m1", "text", "hello", 1));
+        storage.add_message(make_msg("c1", "clipboard", "first", 2));
+        storage.add_message(make_msg("c2", "clipboard", "second", 3));
+        assert_eq!(storage.get_latest_clipboard().unwrap().id, "c2");
+
+        let removed = storage.delete_message("c2").expect("c2 should be removed");
+        assert_eq!(removed.id, "c2");
+        assert_eq!(storage.get_latest_clipboard().unwrap().id, "c1");
+        assert!(storage.delete_message("missing").is_none());
+        assert_eq!(storage.list_messages().len(), 2);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clear_messages_scopes_by_conversation_and_keeps_other_peers() {
+        let dir = make_temp_dir("clearmsg");
+        let storage = Storage::new(dir.clone(), 20, 1024);
+
+        // 群聊
+        storage.add_message(make_msg("g1", "text", "group hello", 1));
+        // 我发给 peer_a 的私聊
+        let mut sent_a = make_msg("pa1", "text", "to a", 2);
+        sent_a.from_id = "me".to_string();
+        sent_a.to_id = "peer_a".to_string();
+        storage.add_message(sent_a);
+        // peer_a 发给我的私聊
+        let mut recv_a = make_msg("pa2", "clipboard", "from a", 3);
+        recv_a.from_id = "peer_a".to_string();
+        recv_a.to_id = "me".to_string();
+        storage.add_message(recv_a);
+        // peer_b 发给我的私聊不应受影响
+        let mut recv_b = make_msg("pb1", "text", "from b", 4);
+        recv_b.from_id = "peer_b".to_string();
+        recv_b.to_id = "me".to_string();
+        storage.add_message(recv_b);
+
+        let cleared_a = storage.clear_messages("peer_a", "me");
+        assert_eq!(cleared_a.len(), 2);
+        assert!(cleared_a.contains(&"pa1".to_string()) && cleared_a.contains(&"pa2".to_string()));
+        let ids: Vec<String> = storage.list_messages().into_iter().map(|m| m.id).collect();
+        assert_eq!(ids, vec!["g1".to_string(), "pb1".to_string()]);
+        // 最新剪贴板记录被清掉后应回退为 None
+        assert!(storage.get_latest_clipboard().is_none());
+
+        let cleared_group = storage.clear_messages("all", "me");
+        assert_eq!(cleared_group, vec!["g1".to_string()]);
+        let ids: Vec<String> = storage.list_messages().into_iter().map(|m| m.id).collect();
+        assert_eq!(ids, vec!["pb1".to_string()]);
 
         let _ = fs::remove_dir_all(&dir);
     }

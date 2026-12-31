@@ -436,3 +436,39 @@ landrop/
 - `cargo test --offline`：35 单元 + 19 集成全部通过（新增：隐私默认值、不可达节点拒绝登记、单向手动添加仍送达且接收端自动登记发送方并拿到真实端口、未开自动同步时忽略对方自动剪贴板且手动推送不改写剪贴板；调整 3 个既有用例以跳过接收端新增的 `peer_update` 事件）。
 - `cargo build --release --offline`：`landrop.exe` 739,840 字节（子系统 3）、`landropw.exe` 740,864 字节（子系统 2）；`/api/health` 返回 `version: 0.1.3`、`auto_clipboard_sync:false`、`discovery:false`；`netstat` 确认仅监听 TCP 18080，无 UDP 18081。
 - 实机启动日志记录「UDP 自动发现已关闭（隐私模式：不广播、不监听）」，界面空态提示手动添加对方 IP。
+
+### 10.8 v0.1.4 消息撤回/删除、图片发送与预览、彻底退出、在线状态刷新
+
+**背景**：用户提出①能否删除消息；②要能发送图片；③继续优化；追加要求④退出软件就彻底退出；⑤更新在线/离线状态。
+
+**实现**
+
+1. **消息删除 / 撤回 / 清空（本机内存历史）**
+   - 存储层新增 `Storage::delete_message(id) -> Option<TextMessage>`（删除最新剪贴板记录时回退 `latest_clipboard` 到上一条）与 `Storage::clear_messages(conv_id, my_id) -> Vec<String>`（群聊 = `to_id` 为空/`all`；私聊 = 我与该设备双向消息）。
+   - 服务端路由：
+     - `DELETE /api/messages/{id}`：删除本地并推 SSE `message_deleted`；若消息由本机发出，异步通知目标设备撤回（`transfer::push_message_delete` → `POST /api/messages/delete`），响应 `{ok, deleted, recall_targets}`；对方发来的消息只删本机。
+     - `POST /api/messages/delete`：对端撤回入口，按 `id` 删除并推 SSE（幂等）。
+     - `POST /api/messages/clear` `{to_id}`：仅清本机该会话消息，推 SSE `messages_cleared`（携带被清 `ids`），不影响对方与磁盘文件。
+   - 前端：消息气泡下方悬停显示「撤回」（自己）/「删除」（对方），确认后调用接口；聊天区头部新增「清空记录」按钮；订阅 `message_deleted` / `messages_cleared` 同步多页面状态。
+
+2. **图片发送、缩略图与查看层（复用流式文件通道）**
+   - 服务端：新增 `GET /api/files/{id}/raw`（`handle_file_download(..., inline=true)`），仅允许 png/jpeg/gif/webp/bmp/ico 位图内联返回：`Content-Disposition: inline` + `X-Content-Type-Options: nosniff` + `Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; sandbox`；其它类型（含 SVG/HTML）返回 415，避免以同源页面执行脚本。`/download` 仍为附件。
+   - 前端：输入区新增「图片」按钮（`accept="image/*"`，支持多选）；拖拽图片直接发送；输入框/页面任意位置 `Ctrl+V` 粘贴截图（`clipboardData.items` 中 `image/*` → 重命名为 `截图-YYYYMMDD-HHMMSS.png` 后走上传）；消息流中图片以 `.img-card` 缩略图显示（`loading="lazy"`），点击打开 `.image-viewer` 大图查看层（Esc/遮罩/×关闭，可下载原图）；图片消息不再显示为普通文件卡片，会话预览显示 `[图片] 文件名`。
+
+3. **彻底退出**
+   - `launch_app_window` 记录所启动 Edge/Chrome `--app` 进程 PID（`APP_WINDOW_PIDS`，上限 16 个）。
+   - 退出流程顺序调整为：通知所有在线设备本机离线（短超时）→ `taskkill /PID <pid> /T /F` 关闭本程序启动的桌面窗口进程树（不触碰用户其它浏览器窗口）→ 停止托盘线程（`WM_CLOSE` 移除图标）→ join 在线探测 / HTTP / 剪贴板 / 发现线程 → 进程返回退出码。界面确认文案与退出提示层同步说明「窗口会关闭、托盘移除、对方变离线」。
+   - 清理了旧版（v0.1.3 及之前）退出后遗留的 9 个 `data/ui-profile` Edge 进程；实测 v0.1.4 退出后 `landropw.exe` 与全部 8 个 profile Edge 进程均归零。
+
+4. **在线 / 离线状态刷新**
+   - `DiscoveryService::set_peer_online(id, online) -> bool`：可切换手动/自动节点在线状态并刷新 `last_seen`。
+   - 新增后台在线探测线程（`spawn_peer_monitor`，每 4 秒一轮）：对每个已知节点并行调用 `transfer::probe_peer_alive`（1.2 秒连接/读写超时，不解析完整 health），状态变化时记录日志并推送 `peer_update` 与 `peers` SSE。
+   - 退出主动通知：`transfer::notify_peer_offline` → 对端 `POST /api/peers/bye {device_id}`（校验来源 IP 与登记 IP 一致或回环），立即标记离线并推送 `peer_update`，响应 `{ok, offline}` 幂等。
+   - 恢复在线：`register_inbound_peer` 对已存在节点调用 `set_peer_online(true)`，收到任意消息/文件立即恢复在线并推送 `peer_update`。
+
+**版本与验证（v0.1.4）**
+- `cargo test --offline`：38 单元 + 23 集成全部通过。新增：消息删除回退剪贴板、按会话清空、撤回同步对端且对方删除仅本机、清空仅影响目标会话与本地、图片 `/raw` 内联头与 CSP、非图片 415、存活探测真假、bye 离线与入站恢复在线、节点在线状态切换。
+- `cargo build --release --offline`：`landrop.exe` 814,592 字节（子系统 3）、`landropw.exe` 815,616 字节（子系统 2）。
+- 实机验证：`/api/health` 返回 `version: 0.1.4`；退出后 `taskkill` 日志记录「已关闭桌面窗口进程（1 个）」「已停止。」，`landropw.exe` 与 profile Edge 进程全部消失。
+- 前端契约测试同步新事件 `message_deleted` / `messages_cleared` 与新 DOM id（`clear-conv-btn`、`send-image-btn`、`image-input`、`image-viewer`、`viewer-img`、`viewer-close-btn`、`viewer-download`）。
+- 隐私边界：删除/清空均为本机内存历史，程序重启后消息本就不保留；撤回仅在对方在线且为 v0.1.4 时同步，离线或旧版本对方可能仍保留；`/raw` 仅位图内联并带 sandbox CSP。

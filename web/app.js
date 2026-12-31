@@ -13,6 +13,9 @@
   var MAX_MESSAGE_WARN = 5000;
   var MSG_PREVIEW_CHARS = 900; // 超长消息（如大段剪贴板文本）在气泡中只预览前 N 个字符，避免整页重绘卡死
   var TIME_SEP_GAP = 300; // 秒：相邻消息间隔超过 5 分钟插入时间分隔条
+  // 内联预览白名单：与服务端 `/raw` 路由保持一致，仅常见位图可直接在聊天里显示
+  var PREVIEW_IMAGE_MIMES = ['image/png', 'image/jpeg', 'image/gif', 'image/webp', 'image/bmp', 'image/x-icon'];
+  var PREVIEW_IMAGE_EXTS = ['png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp', 'ico'];
 
   var state = {
     health: null,
@@ -27,7 +30,8 @@
     sending: false,
     started: false,
     sseState: 'connecting',
-    exited: false
+    exited: false,
+    viewerFileId: ''
   };
 
   var dom = {};
@@ -139,8 +143,7 @@
     return s;
   }
 
-  function fileCategory(name) {
-    var parts = String(name || '').split('.');
+  function fileCategory(name) {    var parts = String(name || '').split('.');
     var ext = parts.length > 1 ? parts.pop().toLowerCase() : '';
     var groups = {
       pdf: ['pdf'],
@@ -158,6 +161,20 @@
     });
     var label = ext ? ext.toUpperCase().slice(0, 4) : 'FILE';
     return { cls: found || 'gen', label: label };
+  }
+
+  function fileExt(name) {
+    var parts = String(name || '').split('.');
+    return parts.length > 1 ? parts.pop().toLowerCase() : '';
+  }
+
+  // 是否为可直接内联预览的位图（SVG 等含脚本风险的类型仍按普通文件处理）
+  function isImageFile(f) {
+    if (!f) return false;
+    var mime = String(f.mime || '').toLowerCase();
+    if (mime && mime.indexOf(';') >= 0) mime = mime.split(';')[0].trim();
+    if (PREVIEW_IMAGE_MIMES.indexOf(mime) >= 0) return true;
+    return PREVIEW_IMAGE_EXTS.indexOf(fileExt(f.name)) >= 0;
   }
 
   /* ============================== 轻提示 / 复制 ============================== */
@@ -451,7 +468,8 @@
     state.files.forEach(function (f) {
       if (!fileInConv(convId, f)) return;
       if (!best || toMs(f.ts) >= best.ts) {
-        var text = '[文件] ' + f.name;
+        var kindLabel = isImageFile(f) ? '[图片] ' : '[文件] ';
+        var text = kindLabel + f.name;
         if (f.from_id === me) text = '我: ' + text;
         else if (f.from_name) text = f.from_name + ': ' + text;
         best = { ts: toMs(f.ts), text: text, rawTs: f.ts };
@@ -521,7 +539,7 @@
       + '<path d="M21 11.5a8.4 8.4 0 0 1-8.5 8.3 8.8 8.8 0 0 1-3.9-.9L3.5 20.5l1.6-4.8A8 8 0 0 1 4 11.5 8.4 8.4 0 0 1 12.5 3.2 8.4 8.4 0 0 1 21 11.5Z"></path>'
       + '</svg></div>'
       + '<strong>' + (group ? '还没有人发言' : '还没有私聊记录') + '</strong>'
-      + '<span>' + (group ? '发一句文字打个招呼，或把文件直接拖进窗口' : '在下方输入消息，或拖入文件发给对方') + '</span>'
+      + '<span>' + (group ? '发一句文字打个招呼，或把图片/文件直接拖进窗口、粘贴截图' : '在下方输入消息，或拖入文件/图片、粘贴截图发给对方') + '</span>'
       + '</div>';
   }
 
@@ -592,7 +610,11 @@
       + '<div class="msg-body">'
       + (showName ? '<div class="msg-name">' + esc(m.from_name || '对方') + '</div>' : '')
       + '<div class="msg-bubble copyable' + (isLong ? ' is-long' : '') + '" data-copy-msg="' + esc(m.id) + '" title="' + (isLong ? '点击复制完整内容' : '点击复制文字') + '">' + esc(shown) + more + '</div>'
-      + '<div class="msg-sub">' + (clip ? '<span class="msg-tag">剪贴板</span>' : '') + '<span>' + esc(fmtClock(m.ts)) + '</span></div>'
+      + '<div class="msg-sub">' + (clip ? '<span class="msg-tag">剪贴板</span>' : '') + '<span>' + esc(fmtClock(m.ts)) + '</span>'
+      + '<button type="button" class="msg-del" data-del-msg="' + esc(m.id) + '" title="'
+      + (mine ? '撤回这条消息（同时尝试从对方记录中移除）' : '删除这条消息（仅本机）') + '">'
+      + (mine ? '撤回' : '删除') + '</button>'
+      + '</div>'
       + '</div></div>';
   }
 
@@ -611,6 +633,7 @@
   }
 
   function renderFileRow(f, me) {
+    if (isImageFile(f)) return renderImageRow(f, me);
     var mine = f.from_id === me;
     var cat = fileCategory(f.name);
     var meta = (mine ? '我' : (f.from_name || '对方')) + ' · ' + fmtSize(f.size);
@@ -630,10 +653,56 @@
       + '</div></div></div>';
   }
 
+  function renderImageRow(f, me) {
+    var mine = f.from_id === me;
+    var meta = (mine ? '我' : (f.from_name || '对方')) + ' · ' + fmtSize(f.size) + ' · ' + fmtClock(f.ts);
+    return '<div class="msg-row ' + (mine ? 'me' : 'other') + '" data-file-id="' + esc(f.id) + '">'
+      + (mine ? '' : avatarHtml(f.from_id, f.from_name || '对方'))
+      + '<div class="msg-body">'
+      + '<div class="img-card">'
+      + '<img class="img-thumb" src="' + esc(filePreviewUrl(f.id)) + '" alt="' + esc(f.name) + '" title="点击查看大图" loading="lazy" data-preview-file="' + esc(f.id) + '">'
+      + '<div class="img-meta">'
+      + '<span class="img-name" title="' + esc(f.name) + '">' + esc(f.name) + '</span>'
+      + '<span class="img-actions">'
+      + '<a class="file-btn" href="' + esc(fileDownloadUrl(f.id)) + '" download="' + esc(f.name) + '">下载</a>'
+      + '<button type="button" class="file-btn danger" data-del-file="' + esc(f.id) + '">删除</button>'
+      + '</span>'
+      + '</div>'
+      + '<div class="img-meta" style="padding-top:0">' + esc(meta) + '</div>'
+      + '</div></div></div>';
+  }
+
   function fileDownloadUrl(id) {
     var url = '/api/files/' + encodeURIComponent(id) + '/download';
     if (state.token) url += '?token=' + encodeURIComponent(state.token);
     return url;
+  }
+
+  function filePreviewUrl(id) {
+    var url = '/api/files/' + encodeURIComponent(id) + '/raw';
+    if (state.token) url += '?token=' + encodeURIComponent(state.token);
+    return url;
+  }
+
+  /* ============================== 图片查看层 ============================== */
+
+  function openViewer(f) {
+    if (!f || !dom.imageViewer) return;
+    state.viewerFileId = f.id;
+    dom.viewerImg.src = filePreviewUrl(f.id);
+    dom.viewerImg.alt = f.name || '图片';
+    dom.viewerName.textContent = (f.name || '图片') + ' · ' + fmtSize(f.size);
+    dom.viewerDownload.href = fileDownloadUrl(f.id);
+    dom.viewerDownload.setAttribute('download', f.name || 'image');
+    dom.imageViewer.classList.remove('hidden');
+    if (dom.viewerCloseBtn) dom.viewerCloseBtn.focus();
+  }
+
+  function closeViewer() {
+    if (!dom.imageViewer) return;
+    dom.imageViewer.classList.add('hidden');
+    dom.viewerImg.removeAttribute('src');
+    state.viewerFileId = '';
   }
 
   /* ============================== 渲染：上传进度 ============================== */
@@ -748,6 +817,58 @@
     files.forEach(function (f) { uploadOne(f); });
   }
 
+  function isImageMime(type) {
+    var mime = String(type || '').toLowerCase().split(';')[0].trim();
+    return PREVIEW_IMAGE_MIMES.indexOf(mime) >= 0;
+  }
+
+  function stampNow() {
+    var d = new Date();
+    return String(d.getFullYear()) + pad2(d.getMonth() + 1) + pad2(d.getDate())
+      + '-' + pad2(d.getHours()) + pad2(d.getMinutes()) + pad2(d.getSeconds());
+  }
+
+  // 粘贴截图：File 对象来自剪贴板时名字通常是 "image.png"，改成带时间戳的易读名称
+  function renamePastedImage(file, type, seq) {
+    var mime = String(type || file.type || '').toLowerCase();
+    var extMap = {
+      'image/png': 'png', 'image/jpeg': 'jpg', 'image/gif': 'gif',
+      'image/webp': 'webp', 'image/bmp': 'bmp', 'image/x-icon': 'ico'
+    };
+    var ext = extMap[mime] || 'png';
+    var name = '截图-' + stampNow() + (seq ? '-' + (seq + 1) : '') + '.' + ext;
+    try {
+      return new File([file], name, { type: file.type || mime, lastModified: Date.now() });
+    } catch (e) {
+      try { file.name = name; } catch (e2) { /* 忽略 */ }
+      return file;
+    }
+  }
+
+  function handlePasteImages(e) {
+    var cd = e.clipboardData;
+    if (!cd) return;
+    var files = [];
+    if (cd.items && cd.items.length) {
+      for (var i = 0; i < cd.items.length; i++) {
+        var it = cd.items[i];
+        if (it && it.kind === 'file' && isImageMime(it.type)) {
+          var f = it.getAsFile();
+          if (f) files.push(renamePastedImage(f, it.type, files.length));
+        }
+      }
+    } else if (cd.files && cd.files.length) {
+      for (var j = 0; j < cd.files.length; j++) {
+        var cf = cd.files[j];
+        if (cf && isImageMime(cf.type)) files.push(renamePastedImage(cf, cf.type, files.length));
+      }
+    }
+    if (!files.length) return; // 普通文字粘贴走浏览器默认行为
+    e.preventDefault();
+    uploadFiles(files);
+    showToast('正在发送粘贴的图片（' + files.length + ' 张）…', 'info', 1800);
+  }
+
   function uploadOne(file) {
     if (!state.health) { showToast('尚未连接到 LanDrop 服务', 'error'); return; }
     var id = 'up_' + (++uploadSeq) + '_' + Date.now().toString(36);
@@ -840,10 +961,65 @@
     if (!ok) return;
     api('/api/files/' + encodeURIComponent(id), { method: 'DELETE' }).then(function () {
       state.files.delete(id);
+      if (state.viewerFileId === id) closeViewer();
       if (state.fileTargets[id]) { delete state.fileTargets[id]; saveTargets(); }
       renderFeed(true);
       renderConvList();
       showToast('文件已删除', 'info', 1600);
+    }).catch(handleErr);
+  }
+
+  /* ============================== 消息删除 / 撤回 / 清空 ============================== */
+
+  function deleteMessage(id) {
+    var m = state.messages.get(id);
+    if (!m) return;
+    var mine = m.from_id === myId();
+    var preview = oneLine(m.content, 24);
+    var ask = mine
+      ? '撤回这条消息？\n\n「' + preview + '」\n\n将同时尝试通知对方移除记录；若对方当前离线或使用的是旧版本，对方可能仍保留。'
+      : '删除这条消息？\n\n「' + preview + '」\n\n仅从本机记录中移除，不影响对方。';
+    if (!window.confirm(ask)) return;
+    api('/api/messages/' + encodeURIComponent(id), { method: 'DELETE' }).then(function (data) {
+      state.messages.delete(id);
+      renderFeed(false);
+      renderConvList();
+      if (mine && data && Number(data.recall_targets) > 0) {
+        showToast('已撤回，并已通知 ' + data.recall_targets + ' 台设备同步移除', 'success', 2000);
+      } else if (mine) {
+        showToast('已撤回（对方离线时可能仍保留记录）', 'info', 2200);
+      } else {
+        showToast('消息已从本机删除', 'info', 1600);
+      }
+    }).catch(handleErr);
+  }
+
+  function clearConversation() {
+    var conv = state.active;
+    var count = 0;
+    state.messages.forEach(function (m) {
+      if (msgInConv(conv, m)) count++;
+    });
+    if (!count) {
+      showToast('当前会话没有可清空的消息记录', 'info', 1800);
+      return;
+    }
+    var label = convTitle(conv);
+    if (!window.confirm('清空「' + label + '」的 ' + count + ' 条消息记录？\n\n仅清空本机记录，不影响对方；聊天中的文件不会被删除。')) return;
+    api('/api/messages/clear', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ to_id: conv })
+    }).then(function (data) {
+      var ids = [];
+      state.messages.forEach(function (m) {
+        if (msgInConv(conv, m)) ids.push(m.id);
+      });
+      ids.forEach(function (id) { state.messages.delete(id); });
+      renderFeed(true);
+      renderConvList();
+      var n = data && typeof data.cleared === 'number' ? data.cleared : ids.length;
+      showToast('已清空 ' + n + ' 条消息记录', 'success', 1800);
     }).catch(handleErr);
   }
 
@@ -963,7 +1139,7 @@
 
   function exitApp() {
     if (state.exited) return;
-    if (!window.confirm('退出 LanDrop？\n\n退出后本机服务将停止：其它设备无法访问本机，剪贴板也不再自动同步。')) return;
+    if (!window.confirm('退出 LanDrop？\n\n将停止本机服务并关闭聊天窗口，托盘图标也会移除。\n其它设备会看到你离线，无法再向你发送消息或文件。')) return;
     api('/api/shutdown', { method: 'POST' }).then(function () {
       markExited();
     }).catch(function (err) {
@@ -1036,6 +1212,7 @@
       var data = safeParse(ev.data);
       if (!data || !data.id) return;
       state.files.delete(data.id);
+      if (state.viewerFileId === data.id) closeViewer();
       if (state.fileTargets[data.id]) { delete state.fileTargets[data.id]; saveTargets(); }
       renderFeed(false);
       renderConvList();
@@ -1045,6 +1222,18 @@
       if (data && typeof data.auto_clipboard_sync === 'boolean') {
         setClipboardEnabled(data.auto_clipboard_sync);
       }
+    });
+    es.addEventListener('message_deleted', function (ev) {
+      var data = safeParse(ev.data);
+      if (!data || !data.id) return;
+      state.messages.delete(data.id);
+      scheduleLiveRender();
+    });
+    es.addEventListener('messages_cleared', function (ev) {
+      var data = safeParse(ev.data);
+      if (!data || !Array.isArray(data.ids)) return;
+      data.ids.forEach(function (id) { state.messages.delete(id); });
+      scheduleLiveRender();
     });
   }
 
@@ -1345,8 +1534,10 @@
     dom.chatTitle = $('chat-title');
     dom.chatSubtitle = $('chat-subtitle');
     dom.sendFileBtn = $('send-file-btn');
+    dom.clearConvBtn = $('clear-conv-btn');
     dom.feed = $('messages-feed');
     dom.attachBtn = $('attach-btn');
+    dom.sendImageBtn = $('send-image-btn');
     dom.composerHint = $('composer-hint');
     dom.charCount = $('message-char-count');
     dom.messageInput = $('message-input');
@@ -1354,6 +1545,12 @@
     dom.dropOverlay = $('drop-overlay');
     dom.dropHint = $('drop-hint');
     dom.fileInput = $('file-input');
+    dom.imageInput = $('image-input');
+    dom.imageViewer = $('image-viewer');
+    dom.viewerImg = $('viewer-img');
+    dom.viewerName = $('viewer-name');
+    dom.viewerDownload = $('viewer-download');
+    dom.viewerCloseBtn = $('viewer-close-btn');
     dom.authModal = $('auth-modal');
     dom.authForm = $('auth-form');
     dom.pinInput = $('pin-input');
@@ -1441,6 +1638,24 @@
       dom.fileInput.value = '';
     });
 
+    if (dom.clearConvBtn) dom.clearConvBtn.addEventListener('click', clearConversation);
+    if (dom.sendImageBtn) dom.sendImageBtn.addEventListener('click', function () { dom.imageInput.click(); });
+    if (dom.imageInput) dom.imageInput.addEventListener('change', function () {
+      var files = dom.imageInput.files;
+      if (files && files.length) uploadFiles(files);
+      dom.imageInput.value = '';
+    });
+    document.addEventListener('paste', handlePasteImages);
+
+    if (dom.viewerCloseBtn) dom.viewerCloseBtn.addEventListener('click', closeViewer);
+    if (dom.imageViewer) dom.imageViewer.addEventListener('click', function (e) {
+      // 点击遮罩或关闭按钮关闭；点击图片本身不关闭
+      if (e.target === dom.imageViewer || e.target === dom.viewerCloseBtn) closeViewer();
+    });
+    document.addEventListener('keydown', function (e) {
+      if (e.key === 'Escape' && state.viewerFileId) closeViewer();
+    });
+
     dom.messageInput.addEventListener('input', function () {
       autoResize();
       updateComposerState();
@@ -1458,6 +1673,19 @@
       if (del) {
         e.preventDefault();
         deleteFile(del.getAttribute('data-del-file'));
+        return;
+      }
+      var delMsg = e.target.closest ? e.target.closest('[data-del-msg]') : null;
+      if (delMsg) {
+        e.preventDefault();
+        deleteMessage(delMsg.getAttribute('data-del-msg'));
+        return;
+      }
+      var preview = e.target.closest ? e.target.closest('[data-preview-file]') : null;
+      if (preview) {
+        e.preventDefault();
+        var pf = state.files.get(preview.getAttribute('data-preview-file'));
+        if (pf) openViewer(pf);
         return;
       }
       var bubble = e.target.closest ? e.target.closest('[data-copy-msg]') : null;

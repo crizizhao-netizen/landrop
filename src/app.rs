@@ -26,12 +26,20 @@ use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// 剪贴板轮询间隔：足够灵敏，同时避免高频占用 Win32 剪贴板。
 const CLIPBOARD_POLL_INTERVAL: Duration = Duration::from_millis(250);
+/// 节点在线状态探测周期：定期请求每个已知节点的 `/api/health`，更新在线/离线状态。
+const PEER_PROBE_INTERVAL: Duration = Duration::from_secs(4);
+/// 一轮探测最多等待的时间（各节点并行探测，互不阻塞）。
+const PEER_PROBE_ROUND_TIMEOUT: Duration = Duration::from_millis(1800);
+
+/// 由本进程启动的桌面聊天窗口（Edge/Chrome `--app`）进程 PID 列表。
+/// 退出时统一结束，确保「退出软件」后窗口、托盘、后台进程一起消失。
+static APP_WINDOW_PIDS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
 
 /// 诊断日志路径（`<data_dir>/landrop.log`）。GUI 版没有控制台，启动失败或卡住时靠它定位。
 static LOG_PATH: Mutex<Option<PathBuf>> = Mutex::new(None);
@@ -291,6 +299,9 @@ fn run_with_tray(gui_default_tray: bool) -> Result<(), String> {
     // 5. 启动剪贴板同步线程（仅当开启自动同步时才有意义，但关闭后仍可在页面手动推送）
     let clip_handle = spawn_clipboard_watcher(Arc::clone(&state), Arc::clone(&shutdown));
 
+    // 5.0 节点在线状态探测线程：隐私模式不广播也能及时发现对方下线/重新上线
+    let presence_handle = spawn_peer_monitor(Arc::clone(&state), Arc::clone(&shutdown));
+
     log_line("HTTP/SSE 服务已启动，信号与剪贴板线程已就绪");
 
     // 5.1 系统托盘图标（Windows）：窗口被关闭或页面卡住时，仍可从托盘重新打开窗口 / 退出程序。
@@ -340,10 +351,16 @@ fn run_with_tray(gui_default_tray: bool) -> Result<(), String> {
     shutdown.store(true, Ordering::Relaxed);
     log_line("收到退出请求，开始优雅退出");
 
-    // 7. 优雅退出：先移除托盘图标，再等待后台线程收尾
+    // 7. 彻底退出：
+    //    a) 先通知在线设备本机离线（对方界面立即变灰，不用等探测超时）
+    //    b) 关闭本进程启动的桌面聊天窗口（Edge/Chrome 应用模式）
+    //    c) 移除托盘图标并等待后台线程收尾
+    notify_peers_offline(&state);
+    close_app_windows();
     if let Some(handle) = tray_handle {
         handle.stop();
     }
+    let _ = presence_handle.join();
     let _ = http_handle.join();
     let _ = clip_handle.join();
     for h in discovery_handles {
@@ -352,6 +369,152 @@ fn run_with_tray(gui_default_tray: bool) -> Result<(), String> {
     log_line("已停止。");
     emit("\n[landrop] 已停止。\n");
     Ok(())
+}
+
+/// 节点在线状态监控线程：每 `PEER_PROBE_INTERVAL` 并行探测所有已知节点，
+/// 在线状态变化时更新设备表并推送 SSE（`peer_update` + `peers`），让界面实时刷新。
+fn spawn_peer_monitor(state: Arc<AppState>, shutdown: Arc<AtomicBool>) -> thread::JoinHandle<()> {
+    thread::Builder::new()
+        .name("landrop-presence".to_string())
+        .spawn(move || {
+            let step = Duration::from_millis(250);
+            let steps = (PEER_PROBE_INTERVAL.as_millis() / step.as_millis()).max(1) as usize;
+            while !shutdown.load(Ordering::Relaxed) {
+                for _ in 0..steps {
+                    if shutdown.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    thread::sleep(step);
+                }
+                if shutdown.load(Ordering::Relaxed) {
+                    break;
+                }
+                probe_all_peers(&state);
+            }
+        })
+        .expect("failed to spawn peer monitor thread")
+}
+
+fn probe_all_peers(state: &Arc<AppState>) {
+    let peers = state.discovery.list_peers();
+    if peers.is_empty() {
+        return;
+    }
+    let (tx, rx) = mpsc::channel::<(String, bool)>();
+    let total = peers.len();
+    for peer in peers {
+        let tx = tx.clone();
+        let id = peer.device_id.clone();
+        let ip = peer.ip.clone();
+        let port = peer.http_port;
+        let _ = thread::Builder::new()
+            .name("landrop-probe".to_string())
+            .spawn(move || {
+                let alive = transfer::probe_peer_alive(&ip, port);
+                let _ = tx.send((id, alive));
+            });
+    }
+    drop(tx);
+    let deadline = Instant::now() + PEER_PROBE_ROUND_TIMEOUT;
+    for _ in 0..total {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            break;
+        }
+        let Ok((id, alive)) = rx.recv_timeout(left) else {
+            break;
+        };
+        if state.discovery.set_peer_online(&id, alive) {
+            if let Some(peer) = state.discovery.find_peer(&id) {
+                log_line(&format!(
+                    "设备 {}（{}）状态变为{}",
+                    peer.name,
+                    peer.device_id,
+                    if alive { "在线" } else { "离线" }
+                ));
+            }
+            if let Some(peer) = state.discovery.find_peer(&id) {
+                state
+                    .events
+                    .publish(SseEvent::new("peer_update", peer.to_json()));
+            }
+            let items: Vec<String> = state
+                .discovery
+                .list_peers()
+                .iter()
+                .map(|p| p.to_json())
+                .collect();
+            state
+                .events
+                .publish(SseEvent::new("peers", format!("[{}]", items.join(","))));
+        }
+    }
+}
+
+/// 退出前逐个通知当前在线设备「我离线了」；短超时，避免对端已关机时拖慢退出。
+fn notify_peers_offline(state: &AppState) {
+    let peers = state.discovery.online_peers();
+    if peers.is_empty() {
+        return;
+    }
+    let token = if state.config.requires_auth() {
+        Some(state.config.pin.clone())
+    } else {
+        None
+    };
+    let mut notified = 0usize;
+    for peer in &peers {
+        if transfer::notify_peer_offline(peer, &state.config.device_id, token.as_deref()).is_ok() {
+            notified += 1;
+        }
+    }
+    log_line(&format!(
+        "已通知 {notified}/{} 台在线设备本机离线",
+        peers.len()
+    ));
+}
+
+/// 记录由本进程启动的桌面窗口进程 PID（供退出时统一关闭）。
+fn record_app_window(pid: u32) {
+    let mut guard = APP_WINDOW_PIDS.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.len() >= 16 {
+        guard.remove(0);
+    }
+    if !guard.contains(&pid) {
+        guard.push(pid);
+    }
+}
+
+/// 关闭本进程启动的全部桌面聊天窗口（Edge/Chrome 应用模式）。
+/// 只按记录的 PID 及其子进程树结束，不影响用户其它浏览器窗口。
+fn close_app_windows() {
+    let pids: Vec<u32> = {
+        let mut guard = APP_WINDOW_PIDS.lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::take(&mut *guard)
+    };
+    if pids.is_empty() {
+        return;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        for pid in &pids {
+            let status = std::process::Command::new("taskkill")
+                .args(["/PID", &pid.to_string(), "/T", "/F"])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .creation_flags(CREATE_NO_WINDOW)
+                .status();
+            let _ = status;
+        }
+        log_line(&format!("已关闭桌面窗口进程（{} 个）", pids.len()));
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = pids;
+    }
 }
 
 /// 剪贴板监听线程：本机复制 → 记录历史 + SSE 通知 → 推送到全部在线节点。
@@ -450,8 +613,13 @@ fn launch_app_window(cfg: &AppConfig) {
                     .stdout(std::process::Stdio::null())
                     .stderr(std::process::Stdio::null());
                 match cmd.spawn() {
-                    Ok(_) => {
-                        log_line(&format!("已启动桌面窗口（{url}，浏览器：{}）", browser.display()));
+                    Ok(child) => {
+                        record_app_window(child.id());
+                        log_line(&format!(
+                            "已启动桌面窗口（{url}，浏览器：{}，PID {}）",
+                            browser.display(),
+                            child.id()
+                        ));
                         return;
                     }
                     Err(e) => {
@@ -606,7 +774,7 @@ fn banner_text(cfg: &AppConfig, discovery_enabled: bool, discovery_ok: bool, tra
     if tray_active {
         out.push_str("  系统托盘   : 已显示 LanDrop 图标（单击打开窗口，右键菜单可「退出 LanDrop」）\n");
     }
-    out.push_str("  按 Ctrl+C 停止服务；界面左上角「退出」按钮同样可停止并退出程序。\n");
+    out.push_str("  按 Ctrl+C、界面「退出」按钮或托盘菜单「退出」均可彻底退出（关闭窗口与托盘图标并通知对方离线）。\n");
     out.push_str("============================================================\n");
     out
 }

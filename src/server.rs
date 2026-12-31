@@ -530,6 +530,9 @@ fn handle_connection(state: Arc<AppState>, stream: TcpStream) {
         ("POST", "/api/peers/manual") => {
             handle_add_manual_peer(&state, &req, &mut reader);
         }
+        ("POST", "/api/peers/bye") => {
+            handle_peer_bye(&state, &req, &mut reader);
+        }
         ("GET", "/api/messages") => {
             let msgs = state.storage.list_messages();
             let items: Vec<String> = msgs.iter().map(|m| m.to_json()).collect();
@@ -541,6 +544,16 @@ fn handle_connection(state: Arc<AppState>, stream: TcpStream) {
         }
         ("POST", "/api/messages/ingest") => {
             handle_ingest_message(&state, &req, &mut reader);
+        }
+        ("POST", "/api/messages/clear") => {
+            handle_messages_clear(&state, &req, &mut reader);
+        }
+        ("POST", "/api/messages/delete") => {
+            handle_ingest_message_delete(&state, &req, &mut reader);
+        }
+        ("DELETE", p) if p.starts_with("/api/messages/") => {
+            let id = percent_decode(&p["/api/messages/".len()..]);
+            handle_message_delete(&state, &id, reader.get_mut());
         }
         ("POST", "/api/clipboard/push") => {
             handle_clipboard_push(&state, &req, &mut reader);
@@ -570,7 +583,12 @@ fn handle_connection(state: Arc<AppState>, stream: TcpStream) {
         ("GET", p) if p.starts_with("/api/files/") && p.ends_with("/download") => {
             let raw_id = &p["/api/files/".len()..p.len() - "/download".len()];
             let id = percent_decode(raw_id);
-            handle_file_download(&state, &id, reader.get_mut());
+            handle_file_download(&state, &id, reader.get_mut(), false);
+        }
+        ("GET", p) if p.starts_with("/api/files/") && p.ends_with("/raw") => {
+            let raw_id = &p["/api/files/".len()..p.len() - "/raw".len()];
+            let id = percent_decode(raw_id);
+            handle_file_download(&state, &id, reader.get_mut(), true);
         }
         ("DELETE", p) if p.starts_with("/api/files/") => {
             let raw_id = &p["/api/files/".len()..];
@@ -659,6 +677,62 @@ fn handle_add_manual_peer(
             let _ = write_error(reader.get_mut(), "400 Bad Request", &e);
         }
     }
+}
+
+/// `POST /api/peers/bye` —— 对端正常退出前通知本机它已离线，立刻刷新在线状态。
+/// 仅接受来自该节点登记 IP（或回环，便于本机测试）的请求，避免被其它设备伪造离线。
+fn handle_peer_bye(
+    state: &Arc<AppState>,
+    req: &ParsedRequest,
+    reader: &mut BufReader<TcpStream>,
+) {
+    let cl = req.content_length().unwrap_or(0);
+    let body = match read_body_limited(reader, cl, 64 * 1024) {
+        Ok(b) => b,
+        Err(e) => {
+            let _ = write_error(reader.get_mut(), "413 Payload Too Large", &e);
+            return;
+        }
+    };
+    let text = String::from_utf8_lossy(&body);
+    let json = match parse_json(&text) {
+        Ok(v) => v,
+        Err(e) => {
+            let _ = write_error(reader.get_mut(), "400 Bad Request", &e);
+            return;
+        }
+    };
+    let device_id = match json
+        .get("device_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(s) => s.to_string(),
+        None => {
+            let _ = write_error(reader.get_mut(), "400 Bad Request", "device_id is required");
+            return;
+        }
+    };
+    let source_ip = reader
+        .get_ref()
+        .peer_addr()
+        .map(|a| a.ip().to_string())
+        .unwrap_or_default();
+    let mut offline = false;
+    if let Some(peer) = state.discovery.find_peer(&device_id) {
+        let same_source = source_ip == peer.ip || source_ip == "127.0.0.1" || source_ip == "::1";
+        if same_source && state.discovery.set_peer_online(&device_id, false) {
+            offline = true;
+            if let Some(updated) = state.discovery.find_peer(&device_id) {
+                state
+                    .events
+                    .publish(SseEvent::new("peer_update", updated.to_json()));
+            }
+        }
+    }
+    let resp = format!("{{\"ok\":true,\"offline\":{offline}}}");
+    let _ = write_json(reader.get_mut(), "200 OK", &resp);
 }
 
 fn resolve_target_peers(state: &AppState, to_id: &str) -> Vec<PeerInfo> {
@@ -946,6 +1020,14 @@ fn register_inbound_peer(
         return;
     }
     if state.discovery.find_peer(from_id).is_some() {
+        // 已知设备主动发来消息/文件：说明它当前在线（此前可能被探测为离线）
+        if state.discovery.set_peer_online(from_id, true) {
+            if let Some(peer) = state.discovery.find_peer(from_id) {
+                state
+                    .events
+                    .publish(SseEvent::new("peer_update", peer.to_json()));
+            }
+        }
         return;
     }
     let port = if sender_port == 0 {
@@ -1254,7 +1336,7 @@ fn handle_file_upload(
     let _ = write_json(reader.get_mut(), "200 OK", &meta.to_json());
 }
 
-fn handle_file_download(state: &Arc<AppState>, id: &str, stream: &mut TcpStream) {
+fn handle_file_download(state: &Arc<AppState>, id: &str, stream: &mut TcpStream, inline: bool) {
     let (meta, path) = match state.storage.get_file(id) {
         Some(pair) => pair,
         None => {
@@ -1262,6 +1344,25 @@ fn handle_file_download(state: &Arc<AppState>, id: &str, stream: &mut TcpStream)
             return;
         }
     };
+    let content_type = if meta.mime.trim().is_empty() {
+        "application/octet-stream"
+    } else {
+        meta.mime.as_str()
+    };
+    // 内联预览只允许常见位图格式：SVG/HTML 等可携带脚本的类型仍强制走下载，
+    // 避免直接以同源页面打开时执行脚本；同时附带 sandbox CSP 做兜底。
+    let is_inline_image = matches!(
+        content_type.split(';').next().unwrap_or("").trim(),
+        "image/png" | "image/jpeg" | "image/gif" | "image/webp" | "image/bmp" | "image/x-icon"
+    );
+    if inline && !is_inline_image {
+        let _ = write_error(
+            stream,
+            "415 Unsupported Media Type",
+            "only raster images can be previewed inline",
+        );
+        return;
+    }
     let mut file = match File::open(&path) {
         Ok(f) => f,
         Err(_) => {
@@ -1270,25 +1371,27 @@ fn handle_file_download(state: &Arc<AppState>, id: &str, stream: &mut TcpStream)
         }
     };
     let file_len = file.metadata().map(|m| m.len()).unwrap_or(meta.size);
-    let content_type = if meta.mime.trim().is_empty() {
-        "application/octet-stream"
-    } else {
-        meta.mime.as_str()
-    };
     let fallback = ascii_fallback_filename(&meta.name);
     let encoded = percent_encode_rfc5987(&meta.name);
-    let disposition = format!("attachment; filename=\"{fallback}\"; filename*=UTF-8''{encoded}");
+    let disposition = if inline {
+        format!("inline; filename=\"{fallback}\"; filename*=UTF-8''{encoded}")
+    } else {
+        format!("attachment; filename=\"{fallback}\"; filename*=UTF-8''{encoded}")
+    };
 
-    let header = format!(
+    let mut header = format!(
         "HTTP/1.1 200 OK\r\n\
 Content-Type: {content_type}\r\n\
 Content-Length: {file_len}\r\n\
 Content-Disposition: {disposition}\r\n\
 X-Content-Type-Options: nosniff\r\n\
 Cache-Control: no-store\r\n\
-Connection: close\r\n\
-\r\n"
+Connection: close\r\n"
     );
+    if inline {
+        header.push_str("Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; sandbox\r\n");
+    }
+    header.push_str("\r\n");
     if stream.write_all(header.as_bytes()).is_err() {
         return;
     }
@@ -1322,6 +1425,140 @@ fn handle_file_delete(state: &Arc<AppState>, id: &str, stream: &mut TcpStream) {
             let _ = write_error(stream, "500 Internal Server Error", &e);
         }
     }
+}
+
+/// `DELETE /api/messages/:id` —— 删除一条消息。
+/// 若消息是自己发出的，还会异步通知对应接收方同步删除（撤回）；对方发来的消息只删本机记录。
+fn handle_message_delete(state: &Arc<AppState>, id: &str, stream: &mut TcpStream) {
+    let removed = match state.storage.delete_message(id) {
+        Some(m) => m,
+        None => {
+            let _ = write_json(
+                stream,
+                "200 OK",
+                "{\"ok\":true,\"deleted\":false,\"recall_targets\":0}",
+            );
+            return;
+        }
+    };
+    let payload = format!("{{\"id\":{}}}", json_escape(id));
+    state
+        .events
+        .publish(SseEvent::new("message_deleted", &payload));
+
+    let mut recall_targets = 0usize;
+    if removed.from_id == state.config.device_id {
+        let targets = resolve_target_peers(state, &removed.to_id);
+        recall_targets = targets.len();
+        if !targets.is_empty() {
+            let token = auth_token(&state.config).map(|s| s.to_string());
+            let msg_id = removed.id.clone();
+            thread::spawn(move || {
+                for peer in targets {
+                    let _ = transfer::push_message_delete(&peer, &msg_id, token.as_deref());
+                }
+            });
+        }
+    }
+    let resp = format!("{{\"ok\":true,\"deleted\":true,\"recall_targets\":{recall_targets}}}");
+    let _ = write_json(stream, "200 OK", &resp);
+}
+
+/// `POST /api/messages/delete` —— 接收对端撤回通知，删除对应消息并推送 SSE。
+fn handle_ingest_message_delete(
+    state: &Arc<AppState>,
+    req: &ParsedRequest,
+    reader: &mut BufReader<TcpStream>,
+) {
+    let cl = req.content_length().unwrap_or(0);
+    let body = match read_body_limited(reader, cl, 64 * 1024) {
+        Ok(b) => b,
+        Err(e) => {
+            let _ = write_error(reader.get_mut(), "413 Payload Too Large", &e);
+            return;
+        }
+    };
+    let text = String::from_utf8_lossy(&body);
+    let json = match parse_json(&text) {
+        Ok(v) => v,
+        Err(e) => {
+            let _ = write_error(reader.get_mut(), "400 Bad Request", &e);
+            return;
+        }
+    };
+    let id = match json
+        .get("id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(s) => s.to_string(),
+        None => {
+            let _ = write_error(reader.get_mut(), "400 Bad Request", "id is required");
+            return;
+        }
+    };
+    let deleted = state.storage.delete_message(&id).is_some();
+    if deleted {
+        let payload = format!("{{\"id\":{}}}", json_escape(&id));
+        state
+            .events
+            .publish(SseEvent::new("message_deleted", &payload));
+    }
+    let resp = format!("{{\"ok\":true,\"deleted\":{deleted}}}");
+    let _ = write_json(reader.get_mut(), "200 OK", &resp);
+}
+
+/// `POST /api/messages/clear` —— 清空某个会话在本机的消息记录（不影响对方与磁盘文件）。
+fn handle_messages_clear(
+    state: &Arc<AppState>,
+    req: &ParsedRequest,
+    reader: &mut BufReader<TcpStream>,
+) {
+    let cl = req.content_length().unwrap_or(0);
+    let body = match read_body_limited(reader, cl, 64 * 1024) {
+        Ok(b) => b,
+        Err(e) => {
+            let _ = write_error(reader.get_mut(), "413 Payload Too Large", &e);
+            return;
+        }
+    };
+    let to_id = if cl == 0 {
+        "all".to_string()
+    } else {
+        let text = String::from_utf8_lossy(&body);
+        match parse_json(&text) {
+            Ok(json) => json
+                .get("to_id")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("all")
+                .to_string(),
+            Err(e) => {
+                let _ = write_error(reader.get_mut(), "400 Bad Request", &e);
+                return;
+            }
+        }
+    };
+    let removed = state
+        .storage
+        .clear_messages(&to_id, &state.config.device_id);
+    let ids_json: Vec<String> = removed.iter().map(|i| json_escape(i)).collect();
+    let payload = format!(
+        "{{\"to_id\":{},\"ids\":[{}]}}",
+        json_escape(&to_id),
+        ids_json.join(",")
+    );
+    state
+        .events
+        .publish(SseEvent::new("messages_cleared", &payload));
+    let resp = format!(
+        "{{\"ok\":true,\"to_id\":{},\"cleared\":{}}}",
+        json_escape(&to_id),
+        removed.len()
+    );
+    let _ = write_json(reader.get_mut(), "200 OK", &resp);
 }
 
 fn handle_sse(state: &Arc<AppState>, stream: &mut TcpStream) {
