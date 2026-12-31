@@ -1,6 +1,6 @@
 [package]
 name = "landrop"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2021"
 description = "Zero-login LAN clipboard sync and file transfer tool with embedded Web UI"
 license = "MIT"

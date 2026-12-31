@@ -1098,9 +1098,20 @@
   }
 
   function verifyToken(token) {
-    return fetch('/api/peers', { headers: token ? { 'X-Landrop-Token': token } : {} }).then(function (res) {
+    var init = { headers: token ? { 'X-Landrop-Token': token } : {} };
+    var controller = window.AbortController ? new AbortController() : null;
+    var timer = null;
+    if (controller) {
+      init.signal = controller.signal;
+      timer = window.setTimeout(function () { try { controller.abort(); } catch (e) { /* 忽略 */ } }, 6000);
+    }
+    return fetch('/api/peers', init).then(function (res) {
+      if (timer) window.clearTimeout(timer);
       return res.ok;
-    }, function () { return false; });
+    }, function () {
+      if (timer) window.clearTimeout(timer);
+      return false;
+    });
   }
 
   function submitPin(e) {
@@ -1170,10 +1181,86 @@
     });
   }
 
+  /* 启动错误提示层：即使服务未响应或浏览器过旧，也要给出可见原因和出口提示，
+     不再无声地停在「加载中…/正在连接…」让人以为程序卡死。 */
+  function showBootError(title, desc) {
+    var overlay = document.getElementById('boot-overlay');
+    if (!overlay) return;
+    var t = document.getElementById('boot-overlay-title');
+    var d = document.getElementById('boot-overlay-desc');
+    if (t && title) t.textContent = title;
+    if (d && desc) d.textContent = desc;
+    overlay.classList.remove('hidden');
+    try { setSSE('offline'); } catch (e) { /* 忽略 */ }
+  }
+
+  function hideBootError() {
+    var overlay = document.getElementById('boot-overlay');
+    if (overlay) overlay.classList.add('hidden');
+  }
+
+  // 带超时的健康检查：fetch 本身没有超时，服务假死时会永远停在「正在连接…」
+  function fetchHealthOnce(timeoutMs) {
+    return new Promise(function (resolve, reject) {
+      var controller = window.AbortController ? new AbortController() : null;
+      var settled = false;
+      var timer = window.setTimeout(function () {
+        if (settled) return;
+        settled = true;
+        if (controller) { try { controller.abort(); } catch (e) { /* 忽略 */ } }
+        reject(new Error('连接本机服务超时'));
+      }, timeoutMs || 6000);
+      var init = controller ? { signal: controller.signal } : {};
+      fetch('/api/health', init).then(function (res) {
+        return res.text().then(function (text) {
+          var data = null;
+          try { data = text ? JSON.parse(text) : null; } catch (e) { data = null; }
+          if (settled) return;
+          settled = true;
+          window.clearTimeout(timer);
+          if (!data || !data.device_id) { reject(new Error('本机服务返回了异常响应')); return; }
+          resolve(data);
+        });
+      }, function () {
+        if (settled) return;
+        settled = true;
+        window.clearTimeout(timer);
+        reject(new Error('无法连接本机服务'));
+      });
+    });
+  }
+
+  function loadHealthWithRetry() {
+    var attempt = 0;
+    function once() {
+      attempt++;
+      return fetchHealthOnce(6000).catch(function (err) {
+        if (attempt >= 2) throw err;
+        return new Promise(function (resolve) { window.setTimeout(resolve, 800); }).then(once);
+      });
+    }
+    return once();
+  }
+
   function boot() {
-    cacheDom();
-    loadLocalState();
-    bindEvents();
+    // 极旧的 IE / 旧内核浏览器缺少基础 API；不做检测会永远停在静态页面且按钮全部无效
+    var missing = [];
+    if (!window.fetch) missing.push('fetch');
+    if (!window.Promise) missing.push('Promise');
+    if (!window.URLSearchParams) missing.push('URLSearchParams');
+    if (!window.EventSource) missing.push('EventSource');
+    if (missing.length) {
+      showBootError('当前浏览器版本过低', '无法运行 LanDrop 界面（缺少 ' + missing.join('、') + '）。请改用 Edge 或 Chrome 打开：' + window.location.origin + '/');
+      return;
+    }
+    try {
+      cacheDom();
+      loadLocalState();
+      bindEvents();
+    } catch (e) {
+      showBootError('界面初始化失败', (e && e.message ? e.message : String(e)) + '。可右键系统托盘里的 LanDrop 图标选择「退出 LanDrop」，然后重新启动。');
+      return;
+    }
     setSSE('connecting');
 
     // URL 里带 ?token= 时（控制台打印的免输链接），取出口令并清理地址栏
@@ -1187,20 +1274,21 @@
     var convParam = params.get('conv');
     if (convParam) state.active = convParam;
 
-    fetch('/api/health').then(function (res) { return res.json(); }).then(function (health) {
-      if (!health || !health.device_id) throw new Error('bad health');
+    loadHealthWithRetry().then(function (health) {
       applyHealth(health);
       if (health.auth_required) {
         if (!state.token) { setSSE('offline'); showAuthModal(); return; }
         return verifyToken(state.token).then(function (ok) {
           if (!ok) { saveToken(''); setSSE('offline'); showAuthModal(); return; }
+          hideBootError();
           return startApp();
         });
       }
+      hideBootError();
       return startApp();
-    }).catch(function () {
-      setSSE('offline');
-      showToast('无法连接 LanDrop 服务，请确认程序仍在运行后刷新页面', 'error', 4200);
+    }).catch(function (err) {
+      var reason = err && err.message ? err.message : '无法连接本机服务';
+      showBootError('无法连接本机 LanDrop 服务', reason + '。请确认 LanDrop 程序仍在运行；也可以右键系统托盘里的 LanDrop 图标选择「打开主界面」或「退出 LanDrop」，然后重新启动。');
     });
 
     // 周期刷新设备在线状态与时间显示（SSE 断线时也能兜底）
@@ -1230,6 +1318,8 @@
     dom.refreshPeersBtn = $('refresh-peers-btn');
     dom.exitAppBtn = $('exit-app-btn');
     dom.exitOverlay = $('exit-overlay');
+    dom.bootOverlay = $('boot-overlay');
+    dom.bootRetryBtn = $('boot-retry-btn');
     dom.manualPeerForm = $('manual-peer-form');
     dom.manualPeerIp = $('manual-peer-ip');
     dom.manualPeerPort = $('manual-peer-port');
@@ -1270,6 +1360,24 @@
       if (isLocalHost) dom.exitAppBtn.classList.remove('hidden');
       dom.exitAppBtn.addEventListener('click', exitApp);
     }
+
+    if (dom.bootRetryBtn) {
+      dom.bootRetryBtn.addEventListener('click', function () {
+        hideBootError();
+        window.location.reload();
+      });
+    }
+
+    // 启动阶段的脚本异常不要静默吞掉：直接显示可见的错误层，方便定位而不是以为「卡死」
+    window.addEventListener('error', function (ev) {
+      if (state.started) return;
+      showBootError('界面脚本出错', (ev && ev.message ? ev.message + '（' + (ev.filename || '') + ':' + (ev.lineno || 0) + '）' : '未知脚本错误') + '。点击「重试连接」刷新页面。');
+    });
+    window.addEventListener('unhandledrejection', function (ev) {
+      if (state.started) return;
+      var reason = ev && ev.reason;
+      showBootError('界面初始化失败', (reason && reason.message ? reason.message : String(reason || '未知错误')) + '。点击「重试连接」刷新页面，或从系统托盘菜单退出后重新启动。');
+    });
 
     dom.toggleManualPeerBtn.addEventListener('click', function () {
       if (dom.manualPeerForm.classList.contains('hidden')) showManualPeerForm();

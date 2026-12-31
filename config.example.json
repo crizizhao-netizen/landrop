@@ -12,5 +12,6 @@
   "max_messages": 200,
   "download_dir": "downloads",
   "data_dir": "data",
-  "open_window": true
+  "open_window": true,
+  "tray": true
 }

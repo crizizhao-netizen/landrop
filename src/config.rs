@@ -46,6 +46,9 @@ pub struct AppConfig {
     pub data_dir: PathBuf,
     /// 启动后是否自动打开桌面聊天窗口（Edge/Chrome 应用模式）；`--no-window` 可关闭
     pub open_window: bool,
+    /// 是否显示系统托盘图标（`--tray` / `--no-tray` 可显式覆盖）。
+    /// `None` 表示按入口决定：`landropw.exe`（GUI 版）默认开启，`landrop.exe` 控制台版默认关闭。
+    pub tray: Option<bool>,
 }
 
 impl Default for AppConfig {
@@ -67,6 +70,7 @@ impl Default for AppConfig {
             download_dir: PathBuf::from("downloads"),
             data_dir: PathBuf::from("data"),
             open_window: true,
+            tray: None,
         }
     }
 }
@@ -164,6 +168,12 @@ impl AppConfig {
                 "--window" => {
                     cfg.open_window = true;
                 }
+                "--tray" => {
+                    cfg.tray = Some(true);
+                }
+                "--no-tray" => {
+                    cfg.tray = Some(false);
+                }
                 "--download-dir" => {
                     i += 1;
                     cfg.download_dir = PathBuf::from(
@@ -253,6 +263,9 @@ impl AppConfig {
         if let Some(b) = json.get("open_window").and_then(|v| v.as_bool()) {
             self.open_window = b;
         }
+        if let Some(b) = json.get("tray").and_then(|v| v.as_bool()) {
+            self.tray = Some(b);
+        }
     }
 
     pub fn requires_auth(&self) -> bool {
@@ -272,13 +285,15 @@ pub fn usage_text() -> &'static str {
   --bind <addr>            HTTP 监听地址（默认 0.0.0.0）\n\
   --port <port>            HTTP 服务端口（默认 18080）\n\
   --discovery-port <port>  UDP 自动发现端口（默认 18081）\n\
-  --room <code >           局域网群组口令（默认 default）\n\
+  --room <code>            局域网群组口令（默认 default）\n\
   --mode <open|paired>     安全模式（默认 open）\n\
   --pin <pin>              启用 paired 模式并指定 6 位配对码\n\
   --clipboard-sync         开启自动剪贴板同步（默认开启）\n\
   --no-clipboard-sync      关闭自动剪贴板同步\n\
   --no-window              启动后不自动打开桌面聊天窗口（仅提供网页地址）\n\
-  --window                 启动后自动打开桌面聊天窗口（默认行为）\n\
+  --window                 启动后自动打开桌面聊天窗口（默认行为）\
+  --tray                   显示系统托盘图标（landropw.exe 默认开启，landrop.exe 默认关闭）\
+  --no-tray                不显示系统托盘图标\n\
   --download-dir <path>    接收文件保存目录（默认 downloads）\n\
   --data-dir <path>        本地数据目录（默认 data）\n\
   -h, --help               显示帮助信息\n"

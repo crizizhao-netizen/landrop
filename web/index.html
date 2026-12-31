@@ -170,6 +170,25 @@
     </div>
   </div>
 
+  <!-- 启动失败 / 浏览器不兼容提示层（正常情况下隐藏） -->
+  <div class="modal hidden" id="boot-overlay" role="alertdialog" aria-modal="true" aria-labelledby="boot-overlay-title">
+    <div class="modal-card">
+      <div class="modal-icon" aria-hidden="true">
+        <svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M12 4 2.8 19.2h18.4L12 4Z"></path>
+          <path d="M12 10v4.6"></path>
+          <circle cx="12" cy="17.2" r="0.9" fill="currentColor" stroke="none"></circle>
+        </svg>
+      </div>
+      <h2 id="boot-overlay-title">无法启动界面</h2>
+      <p class="modal-desc" id="boot-overlay-desc">无法连接本机 LanDrop 服务，请确认程序仍在运行。</p>
+      <div class="boot-actions">
+        <button class="primary-btn" id="boot-retry-btn" type="button">重试连接</button>
+      </div>
+      <p class="boot-hint">也可以右键任务栏通知区域（系统托盘）里的 <b>LanDrop</b> 图标，选择「打开主界面」或「退出 LanDrop」。</p>
+    </div>
+  </div>
+
   <script src="/app.js" defer></script>
 </body>
 </html>

@@ -17,18 +17,77 @@ use crate::runtime;
 use crate::server::{run_http_server, AppState, EventHub};
 use crate::storage::Storage;
 use crate::transfer;
+use crate::tray;
 
 use std::env;
+use std::fs::OpenOptions;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
 /// 剪贴板轮询间隔：足够灵敏，同时避免高频占用 Win32 剪贴板。
 const CLIPBOARD_POLL_INTERVAL: Duration = Duration::from_millis(250);
+
+/// 诊断日志路径（`<data_dir>/landrop.log`）。GUI 版没有控制台，启动失败或卡住时靠它定位。
+static LOG_PATH: Mutex<Option<PathBuf>> = Mutex::new(None);
+static PANIC_IS_GUI: AtomicBool = AtomicBool::new(false);
+/// 日志超过该大小时轮转（删除旧文件重新写），避免无限增长。
+const LOG_MAX_BYTES: u64 = 512 * 1024;
+
+/// 初始化诊断日志（在数据目录下创建 `landrop.log`）。
+fn init_log(cfg: &AppConfig) {
+    let _ = std::fs::create_dir_all(&cfg.data_dir);
+    let path = cfg.data_dir.join("landrop.log");
+    if let Ok(meta) = std::fs::metadata(&path) {
+        if meta.len() > LOG_MAX_BYTES {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+    if let Ok(mut guard) = LOG_PATH.lock() {
+        *guard = Some(path);
+    }
+}
+
+/// 追加一行带时间戳（Unix 秒）的日志；写失败静默忽略。
+fn log_line(msg: &str) {
+    let path = match LOG_PATH.lock() {
+        Ok(guard) => guard.clone(),
+        Err(_) => return,
+    };
+    let Some(path) = path else {
+        return;
+    };
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(&path) {
+        let _ = writeln!(file, "[{secs}] {msg}");
+    }
+}
+
+/// 安装 panic 钩子：记录到日志文件；GUI 版额外弹出消息框，避免静默消失让人以为「卡死」。
+fn install_panic_hook(gui: bool) {
+    PANIC_IS_GUI.store(gui, Ordering::SeqCst);
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        log_line(&format!("panic: {info}"));
+        if PANIC_IS_GUI.load(Ordering::Relaxed) {
+            show_error_box(
+                "LanDrop 内部错误",
+                &format!(
+                    "程序遇到内部错误，即将停止。\n\n{info}\n\n详细日志位于数据目录下的 landrop.log"
+                ),
+            );
+        }
+        default_hook(info);
+    }));
+}
 
 /// 容错写标准输出（无控制台的 GUI 子系统进程里写失败会被静默忽略）。
 fn emit(text: &str) {
@@ -46,18 +105,23 @@ fn emit_err(text: &str) {
 
 /// 控制台入口（`landrop.exe`）：启动服务并在失败时把原因写到 stderr。
 pub fn start_cli() -> ExitCode {
-    match run() {
+    install_panic_hook(false);
+    match run_with_tray(false) {
         Ok(()) => ExitCode::SUCCESS,
         Err(msg) => {
+            log_line(&format!("启动失败: {msg}"));
             emit_err(&format!("[landrop] 启动失败: {msg}\n"));
             ExitCode::FAILURE
         }
     }
 }
 
-/// 无控制台入口（`landropw.exe`）：没有控制台可输出，失败原因用系统消息框提示。
+/// 无控制台入口（`landropw.exe`）：没有控制台可输出，失败原因用系统消息框提示；
+/// 默认显示系统托盘图标，方便随时重新打开窗口或退出程序。
 pub fn start_gui() {
-    if let Err(msg) = run() {
+    install_panic_hook(true);
+    if let Err(msg) = run_with_tray(true) {
+        log_line(&format!("启动失败: {msg}"));
         show_error_box("LanDrop 启动失败", &msg);
     }
 }
@@ -98,8 +162,9 @@ fn show_error_box(title: &str, message: &str) {
     emit_err(&format!("{title}: {message}\n"));
 }
 
-/// 运行主流程：加载配置 → 启动 HTTP / 发现 / 剪贴板 → 打开桌面窗口 → 等待退出信号。
-pub fn run() -> Result<(), String> {
+/// 运行主流程：加载配置 → 启动 HTTP / 发现 / 剪贴板 → 托盘图标 → 打开桌面窗口 → 等待退出信号。
+/// `gui_default_tray` 为 true 时（`landropw.exe`）默认显示托盘图标；配置里的 `--tray/--no-tray` 优先。
+fn run_with_tray(gui_default_tray: bool) -> Result<(), String> {
     let cfg = match AppConfig::load_from_args(env::args().skip(1)) {
         Ok(Some(cfg)) => cfg,
         Ok(None) => {
@@ -113,17 +178,43 @@ pub fn run() -> Result<(), String> {
         }
     };
 
+    init_log(&cfg);
+    log_line(&format!(
+        "启动 v{APP_VERSION}（{} 入口，port={}，tray={:?}，window={}）",
+        if gui_default_tray { "GUI" } else { "CLI" },
+        cfg.http_port,
+        cfg.tray,
+        cfg.open_window
+    ));
+    let tray_wanted = cfg.tray.unwrap_or(gui_default_tray);
+
     shutdown_signal::install();
+
+    // 0. 单实例唤起：若同端口的托盘实例已在运行，直接让它的托盘线程重新打开窗口，本进程退出。
+    if cfg.open_window && tray::signal_existing_show(cfg.http_port) {
+        emit(&format!(
+            "[landrop] 检测到本机已有 LanDrop 实例（端口 {}）在运行，已唤出其窗口。\n",
+            cfg.http_port
+        ));
+        log_line("检测到已有托盘实例，已唤出窗口，本进程退出");
+        return Ok(());
+    }
 
     // 1. HTTP 服务监听（失败即退出：这是核心能力，不能降级）
     //    若端口已被「已有的 LanDrop 实例」占用（例如用户关了窗口又双击了一次图标），
     //    不再弹出「启动失败」，而是复用现有实例并重新打开它的聊天窗口。
+    //    注意：启动 HTTP 服务线程与打开窗口之前，所有可能耗时/阻塞的事情都必须放在子线程里，
+    //    保证窗口出现时服务已可用。
     let listen_addr = format!("{}:{}", cfg.bind_addr, cfg.http_port);
     let listener = match TcpListener::bind(&listen_addr) {
         Ok(listener) => listener,
         Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
             if existing_landrop_instance(&cfg.bind_addr, cfg.http_port) {
                 let url = format!("http://127.0.0.1:{}/", cfg.http_port);
+                log_line(&format!(
+                    "端口 {} 已被已有 LanDrop 实例占用，复用并打开窗口",
+                    cfg.http_port
+                ));
                 emit(&format!(
                     "[landrop] 检测到本机已有 LanDrop 实例在运行（{url}），已复用该实例并打开窗口。\n"
                 ));
@@ -132,11 +223,13 @@ pub fn run() -> Result<(), String> {
                 }
                 return Ok(());
             }
+            log_line(&format!("无法监听 {listen_addr}: {e}（被其它程序占用）"));
             return Err(format!(
                 "无法监听 {listen_addr}: {e}（端口可能被其它程序占用，请用 --port 指定其它端口）"
             ));
         }
         Err(e) => {
+            log_line(&format!("无法监听 {listen_addr}: {e}"));
             return Err(format!(
                 "无法监听 {listen_addr}: {e}（端口可能被占用，请用 --port 指定其它端口）"
             ));
@@ -194,14 +287,41 @@ pub fn run() -> Result<(), String> {
     // 5. 启动剪贴板同步线程（仅当开启自动同步时才有意义，但关闭后仍可在页面手动推送）
     let clip_handle = spawn_clipboard_watcher(Arc::clone(&state), Arc::clone(&shutdown));
 
-    emit(&banner_text(&cfg, discovery_handles.len() == 2));
+    log_line("HTTP/SSE 服务已启动，信号与剪贴板线程已就绪");
 
-    // 5.1 自动打开桌面聊天窗口（独立应用窗口，无地址栏；--no-window 可关闭）
+    // 5.1 系统托盘图标（Windows）：窗口被关闭或页面卡住时，仍可从托盘重新打开窗口 / 退出程序。
+    //     先创建托盘再打开窗口，保证窗口启动期间用户也能操作托盘。
+    let tray_handle = if tray_wanted {
+        let cfg_for_tray = cfg.clone();
+        let open_cb: Arc<dyn Fn() + Send + Sync> = Arc::new(move || launch_app_window(&cfg_for_tray));
+        match tray::start(cfg.http_port, open_cb) {
+            Ok(handle) => {
+                log_line(&format!(
+                    "托盘图标线程已启动（通知区域图标：{}）",
+                    if tray::icon_added() { "已显示" } else { "等待资源管理器" }
+                ));
+                Some(handle)
+            }
+            Err(e) => {
+                emit_err(&format!("[landrop] 警告: 系统托盘不可用: {e}\n"));
+                log_line(&format!("系统托盘不可用: {e}"));
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let tray_active = tray_handle.is_some();
+
+    emit(&banner_text(&cfg, discovery_handles.len() == 2, tray_active));
+
+    // 5.2 自动打开桌面聊天窗口（独立应用窗口，无地址栏；--no-window 可关闭）
     if cfg.open_window {
+        log_line("准备打开桌面聊天窗口");
         launch_app_window(&cfg);
     }
 
-    // 6. 主线程等待退出信号（Ctrl+C / 关闭控制台窗口 / 界面「退出程序」）
+    // 6. 主线程等待退出信号（Ctrl+C / 关闭控制台窗口 / 界面「退出程序」/ 托盘菜单「退出」）
     while !shutdown.load(Ordering::Relaxed)
         && !shutdown_signal::requested()
         && !runtime::shutdown_requested()
@@ -209,13 +329,18 @@ pub fn run() -> Result<(), String> {
         thread::sleep(Duration::from_millis(200));
     }
     shutdown.store(true, Ordering::Relaxed);
+    log_line("收到退出请求，开始优雅退出");
 
-    // 7. 优雅退出：等待后台线程收尾
+    // 7. 优雅退出：先移除托盘图标，再等待后台线程收尾
+    if let Some(handle) = tray_handle {
+        handle.stop();
+    }
     let _ = http_handle.join();
     let _ = clip_handle.join();
     for h in discovery_handles {
         let _ = h.join();
     }
+    log_line("已停止。");
     emit("\n[landrop] 已停止。\n");
     Ok(())
 }
@@ -313,8 +438,12 @@ fn launch_app_window(cfg: &AppConfig) {
                     .stdout(std::process::Stdio::null())
                     .stderr(std::process::Stdio::null());
                 match cmd.spawn() {
-                    Ok(_) => return,
+                    Ok(_) => {
+                        log_line(&format!("已启动桌面窗口（{url}，浏览器：{}）", browser.display()));
+                        return;
+                    }
                     Err(e) => {
+                        log_line(&format!("桌面窗口启动失败（{}）: {e}", browser.display()));
                         emit_err(&format!(
                             "[landrop] 打开桌面窗口失败（{}），回退到默认浏览器: {e}\n",
                             browser.display()
@@ -323,6 +452,7 @@ fn launch_app_window(cfg: &AppConfig) {
                 }
             }
             None => {
+                log_line("未找到 Edge/Chrome，回退默认浏览器");
                 emit_err("[landrop] 未找到 Edge / Chrome，使用默认浏览器打开页面。\n");
             }
         }
@@ -402,7 +532,7 @@ fn is_landrop_health_body(raw: &str) -> bool {
     raw.contains("\"ok\":true") && raw.contains("\"proto\":\"landrop/")
 }
 
-fn banner_text(cfg: &AppConfig, discovery_ok: bool) -> String {
+fn banner_text(cfg: &AppConfig, discovery_ok: bool, tray_active: bool) -> String {
     let addrs = local_ipv4_addrs();
     let mut out = String::new();
     out.push_str("\n============================================================\n");
@@ -459,6 +589,9 @@ fn banner_text(cfg: &AppConfig, discovery_ok: bool) -> String {
         out.push_str("  已指定 --no-window：请用浏览器打开上面的地址。\n");
     }
     out.push_str("  同局域网其它设备无需安装，浏览器打开 http://<本机IP>:端口 即可互传。\n");
+    if tray_active {
+        out.push_str("  系统托盘   : 已显示 LanDrop 图标（单击打开窗口，右键菜单可「退出 LanDrop」）\n");
+    }
     out.push_str("  按 Ctrl+C 停止服务；界面左上角「退出」按钮同样可停止并退出程序。\n");
     out.push_str("============================================================\n");
     out
@@ -508,10 +641,14 @@ mod tests {
     #[test]
     fn banner_mentions_window_and_stop_hints() {
         let cfg = AppConfig::default();
-        let text = banner_text(&cfg, true);
+        let text = banner_text(&cfg, true, false);
         assert!(text.contains("设备名称"));
         assert!(text.contains("已自动打开桌面聊天窗口"));
         assert!(text.contains("退出"));
+        assert!(!text.contains("系统托盘"));
+
+        let with_tray = banner_text(&cfg, true, true);
+        assert!(with_tray.contains("系统托盘"));
     }
 
     #[test]

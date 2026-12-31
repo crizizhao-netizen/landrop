@@ -12,4 +12,5 @@ pub mod runtime;
 pub mod server;
 pub mod storage;
 pub mod transfer;
+pub mod tray;
 pub mod web;

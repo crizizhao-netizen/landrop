@@ -365,7 +365,7 @@ landrop/
 
 - 剪贴板图片 / 富文本同步、文件夹打包、断点续传、限速；
 - 消息与文件索引持久化（仍为内存态，重启清空）；
-- 系统托盘、开机自启（单实例复用已在 10.5 中实现）；
+- 开机自启（托盘图标与单实例唤起已在 10.6 中实现）；
 - 剪贴板图片 / 富文本同步（当前仅同步纯文本）。
 
 ### 10.5 v0.1.1 稳定性修复（防卡顿 / 防死机 / 启动体验）
@@ -386,3 +386,28 @@ landrop/
 - 压测（45 × 300KB 剪贴板消息连续 POST）：平均 44ms、最大 71ms，期间 `/api/health` 45ms 响应；存储仅保留 30 条剪贴板消息，SSE 收到 45/45 条事件；
 - 重复实例实机验证：同端口启动第二个进程输出「检测到本机已有 LanDrop 实例在运行…已复用该实例」并以退出码 0 结束；被 Python 监听的非 LanDrop 端口占用的进程仍以退出码 1 给出明确错误；
 - 隐私脱敏：文档与截图中移除内网 IP 与本机用户目录，替换为 `192.168.1.20` / 相对路径示例；`dist/*.exe` 中无本机路径、用户名或内网地址字符串。
+
+### 10.6 v0.1.2 托盘图标、单实例唤起与「启动界面卡死」修复
+
+**背景**：另一台电脑双击 `landropw.exe` 后界面停在启动页（静态「加载中… / 正在连接…」），点什么都没反应也退不出，只能任务管理器强杀。根因排查与对应修复：
+
+| 可能原因 | 表现 | 修复 |
+| :--- | :--- | :--- |
+| 该机没有 Edge/Chrome（或不在探测路径），回退到 IE 等旧内核默认浏览器，缺少 `fetch/Promise/URLSearchParams/EventSource`，脚本在 `boot()` 开头抛错 | 页面永远停在静态「加载中…」，按钮无响应，退出按钮也未绑定 | 前端启动先做能力检测，缺失时显示「当前浏览器版本过低」提示层与本机地址；Edge/Chrome 探测继续覆盖 `ProgramFiles` / `ProgramFiles(x86)` / `LOCALAPPDATA` 与 `LANDROP_BROWSER` |
+| `/api/health` 无超时（`fetch` 默认无限等待）；服务未就绪/假死时 `boot()` 既不成功也不报错 | 页面停在「正在连接…」，退出按钮点击后要等 20 秒超时才报错 | `boot()` 改用 6 秒超时 + 自动重试 1 次的健康检查；失败显示「无法连接本机 LanDrop 服务」提示层与「重试连接」按钮；`verifyToken` 同样 6 秒超时；启动阶段 `window.onerror` / `unhandledrejection` 直接显示错误层 |
+| 页面不可用时没有任何退出通道（关掉聊天窗口后服务仍在后台、又没有托盘） | 「退不出、没办法操作」 | 新增**系统托盘图标**（`src/tray.rs`，纯 Win32 FFI）：左键单击/双击打开窗口，右键菜单「打开主界面 / 退出 LanDrop」，退出走同一 `runtime::request_shutdown()` 优雅路径 |
+| 重复启动依赖 `bind` 失败 → 探测 `/api/health` → 再拉起窗口，可能重复弹窗或复用到坏页面 | 第二次双击体验不稳定 | **单实例唤起**：托盘隐藏窗口标题带端口（`LanDropTrayWindow:<port>`），第二个进程 `FindWindowW` 定位后 `PostMessageW(WM_TRAY_SHOW)`，由已有进程打开窗口，新进程直接退出（实测 133 ms）；找不到托盘窗口时退回「健康探测 + 自己拉起窗口」 |
+| GUI 进程无控制台，启动失败或 panic 无任何线索 | 远程无法判断发生了什么 | 新增 `<data_dir>/landrop.log` 诊断日志（启动参数、端口绑定结果、托盘创建结果、窗口启动、退出请求、panic；超过 512 KB 轮转；不记录聊天/文件内容）；`landropw.exe` 安装 panic 钩子，panic 时写日志并弹「LanDrop 内部错误」消息框 |
+
+**实现要点**
+- `tray.rs` 在独立 `landrop-tray` 线程运行消息泵：`RegisterClassExW` + `CreateWindowExW` 创建隐藏顶层窗口（标题 `LanDropTrayWindow:<port>`），`Shell_NotifyIconW(NIM_ADD)` 加入通知区域；处理 `WM_LBUTTONUP/WM_LBUTTONDBLCLK`（打开主界面）、`WM_RBUTTONUP/WM_CONTEXTMENU`（`TrackPopupMenu` 菜单）、`TaskbarCreated`（资源管理器重启后自动重建图标）；图标由内存位图 `CreateIconIndirect` 生成（蓝色圆角方块 + 白色箭头，与 favicon 同造型，预乘 Alpha），不依赖外部资源文件；
+- 菜单「退出 LanDrop」只置位 `runtime::request_shutdown()`，与 `/api/shutdown` 同一路径：主循环 200 ms 内感知 → `TrayHandle::stop()` 投递 `WM_CLOSE` 并等待托盘线程移除图标 → 依次 join HTTP / 剪贴板 / UDP 发现线程 → 写日志「已停止。」；
+- 配置新增 `--tray` / `--no-tray` 与 JSON `"tray": true|false`；未指定时 `landropw.exe` 默认开启、`landrop.exe` 默认关闭；
+- 启动顺序保持「先绑定端口 → 再启动 HTTP 线程 → 再创建托盘 → 最后拉起窗口」，窗口出现时服务一定可用。
+
+**版本与验证（v0.1.2）**
+- `cargo build --release --offline`：`landrop.exe` 729,600 字节（子系统 3）、`landropw.exe` 730,112 字节（子系统 2），`/api/health` 返回 `version: 0.1.2`；
+- `cargo test --offline`：35 单元 + 15 集成全部通过（新增托盘窗口标题、图标像素造型、无托盘窗口时 `signal_existing_show` 返回 false 等用例）；
+- 实机：`dist/landropw.exe` 启动日志依次记录「HTTP/SSE 服务已启动，信号与剪贴板线程已就绪」「托盘图标线程已启动（通知区域图标：已显示）」「已启动桌面窗口（…msedge.exe）」；第二次双击在 133 ms 内以退出码 0 结束，日志记录「检测到已有托盘实例，已唤出窗口，本进程退出」，已有进程同时重新拉起窗口；
+- 退出：`POST /api/shutdown` 后日志记录「收到退出请求，开始优雅退出」「已停止。」，进程退出且无残留；
+- 无头 Edge 验证：新页面正常加载并填好设备信息，「启动失败提示层」（`#boot-overlay`）默认隐藏；`#boot-retry-btn` 与能力检测代码已内嵌。
