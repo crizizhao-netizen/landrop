@@ -15,5 +15,6 @@ pub mod server;
 pub mod settings;
 pub mod storage;
 pub mod transfer;
+pub mod transfers;
 pub mod tray;
 pub mod web;

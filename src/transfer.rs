@@ -175,6 +175,33 @@ pub fn push_file_to_peer(
     private_to: Option<&str>,
     sender_port: u16,
 ) -> Result<String, String> {
+    push_file_to_peer_with_progress(
+        peer,
+        file_path,
+        display_name,
+        from_id,
+        from_name,
+        sha256,
+        token,
+        private_to,
+        sender_port,
+        |_| {},
+    )
+}
+
+/// 同 [`push_file_to_peer`]，但每写入一块数据后回调已发送字节数（用于界面显示传送中 / 速度 / 大小）。
+pub fn push_file_to_peer_with_progress<F: FnMut(u64)>(
+    peer: &PeerInfo,
+    file_path: &Path,
+    display_name: &str,
+    from_id: &str,
+    from_name: &str,
+    sha256: &str,
+    token: Option<&str>,
+    private_to: Option<&str>,
+    sender_port: u16,
+    mut on_progress: F,
+) -> Result<String, String> {
     let mut file = File::open(file_path)
         .map_err(|e| format!("failed to open file {}: {e}", file_path.display()))?;
     let file_size = file
@@ -220,6 +247,7 @@ pub fn push_file_to_peer(
         .map_err(|e| format!("failed to send upload headers to {}: {e}", peer.endpoint()))?;
 
     let mut buf = vec![0u8; STREAM_BUF_SIZE];
+    let mut sent: u64 = 0;
     loop {
         let n = file
             .read(&mut buf)
@@ -230,6 +258,8 @@ pub fn push_file_to_peer(
         stream
             .write_all(&buf[..n])
             .map_err(|e| format!("failed to stream file to {}: {e}", peer.endpoint()))?;
+        sent = sent.saturating_add(n as u64);
+        on_progress(sent);
     }
     stream
         .flush()

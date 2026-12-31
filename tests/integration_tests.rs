@@ -12,6 +12,7 @@ use landrop::server::{run_http_server, AppState, EventHub};
 use landrop::settings::LiveSettings;
 use landrop::storage::Storage;
 use landrop::transfer;
+use landrop::transfers::TransferTracker;
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -74,6 +75,7 @@ impl Node {
             cfg.max_clipboard_bytes,
         ));
         let events = Arc::new(EventHub::new());
+        let transfers = Arc::new(TransferTracker::new(Arc::clone(&events)));
         let state = Arc::new(AppState {
             config: cfg,
             storage,
@@ -81,6 +83,7 @@ impl Node {
             clipboard,
             events,
             live,
+            transfers,
             plane: None,
             guard: None,
         });
@@ -460,6 +463,72 @@ fn file_upload_streams_content_sanitizes_name_and_verifies_sha256() {
 }
 
 #[test]
+fn file_transfer_progress_events_and_snapshot_api() {
+    let b = Node::start("b", |_| {});
+    let rx = b.state.events.subscribe();
+    let content: Vec<u8> = (0..200_000u32).map(|i| (i % 253) as u8).collect();
+    let from_name = transfer::percent_encode("另一台电脑");
+    let resp = http(
+        b.port,
+        "POST",
+        "/api/files/upload",
+        &[
+            ("Content-Type", "application/octet-stream"),
+            ("X-Filename", "progress-demo.bin"),
+            ("X-From-Id", "node-remote"),
+            ("X-From-Name", from_name.as_str()),
+        ],
+        &content,
+    );
+    assert_eq!(resp.status, 200, "{}", resp.text());
+
+    // 其它设备发来的文件应产生 direction=receive 的 transfer 进度事件，
+    // 并最终以 status=done、done=total=文件大小 收尾
+    let mut saw_transfer = false;
+    let mut saw_done = false;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        let Ok(ev) = rx.recv_timeout(Duration::from_millis(100)) else {
+            continue;
+        };
+        if ev.event != "transfer" || !ev.data.contains("progress-demo.bin") {
+            continue;
+        }
+        assert!(ev.data.contains("\"direction\":\"receive\""), "{}", ev.data);
+        assert!(ev.data.contains("\"peer_name\":\"另一台电脑\""), "{}", ev.data);
+        saw_transfer = true;
+        if ev.data.contains("\"status\":\"done\"") {
+            assert!(ev.data.contains("\"done\":200000"), "{}", ev.data);
+            assert!(ev.data.contains("\"total\":200000"), "{}", ev.data);
+            saw_done = true;
+            break;
+        }
+    }
+    assert!(saw_transfer, "应推送接收方向的 transfer 事件");
+    assert!(saw_done, "应推送 transfer done 事件");
+
+    // 快照接口返回 JSON 数组，且包含刚完成的传输（供页面刷新 / 断线重连恢复）
+    let snap = http(b.port, "GET", "/api/transfers", &[], &[]);
+    assert_eq!(snap.status, 200);
+    let text = snap.text();
+    assert!(text.starts_with('[') && text.ends_with(']'), "{text}");
+    assert!(text.contains("progress-demo.bin"), "{text}");
+
+    // 本机界面上传（X-From-Id = 本机 device_id）不产生服务器接收进度，避免界面出现重复两行
+    let local_id = b.state.config.device_id.clone();
+    let resp2 = http(
+        b.port,
+        "POST",
+        "/api/files/upload",
+        &[("X-Filename", "local-upload.bin"), ("X-From-Id", local_id.as_str())],
+        b"local",
+    );
+    assert_eq!(resp2.status, 200, "{}", resp2.text());
+    let snap2 = http(b.port, "GET", "/api/transfers", &[], &[]);
+    assert!(!snap2.text().contains("local-upload.bin"), "本机上传不应进入接收进度: {}", snap2.text());
+}
+
+#[test]
 fn file_upload_with_bad_sha256_is_rejected_and_leaves_nothing() {
     let b = Node::start("b", |_| {});
     let content = b"tampered payload";
@@ -752,7 +821,7 @@ fn embedded_web_ui_is_served_from_single_binary() {
     // 说明：`clipboard` 事件与 `message` 事件携带同一份消息体，新版前端只订阅 `message`
     // 以避免同一条剪贴板消息被渲染两次。
     let js_text = js.text();
-    for evt in ["peer_update", "peers", "message", "file_ready", "file_deleted", "config_change", "message_deleted", "messages_cleared"] {
+    for evt in ["peer_update", "peers", "message", "file_ready", "file_deleted", "config_change", "message_deleted", "messages_cleared", "transfer"] {
         assert!(
             js_text.contains(&format!("addEventListener('{evt}'")),
             "前端未订阅后端会发布的事件 {evt}"
@@ -761,7 +830,7 @@ fn embedded_web_ui_is_served_from_single_binary() {
 
     // QQ 风格工作台的关键结构与前端脚本使用的 DOM id 必须一一对应
     for id in [
-        "conv-list", "messages-feed", "message-input", "send-message-btn", "file-input",
+        "conv-list", "messages-feed", "transfer-panel", "message-input", "send-message-btn", "file-input",
         "drop-overlay", "auth-modal", "pin-input", "clipboard-toggle", "push-clipboard-btn",
         "manual-peer-form", "toast-container", "chat-title", "chat-avatar",
         "exit-app-btn", "exit-overlay", "clear-conv-btn", "send-image-btn", "image-input",
@@ -776,6 +845,9 @@ fn embedded_web_ui_is_served_from_single_binary() {
     }
     // 工作台前端应包含上传、下载、鉴权等关键接口约定
     assert!(js_text.contains("/api/files/upload"), "前端缺少文件上传调用");
+    assert!(js_text.contains("/api/transfers"), "前端缺少传输进度快照接口调用");
+    assert!(js_text.contains("fmtSpeed"), "前端缺少传输速度格式化");
+    assert!(js_text.contains("handlePasteFiles"), "前端缺少粘贴任意文件处理");
     assert!(js_text.contains("X-Landrop-Token"), "前端缺少鉴权头部");
     assert!(js_text.contains("/download"), "前端缺少文件下载链接");
     assert!(js_text.contains("/raw"), "前端缺少图片内联预览地址");

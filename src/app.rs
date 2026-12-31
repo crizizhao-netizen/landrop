@@ -18,6 +18,7 @@ use crate::server::{run_http_server, AppState, EventHub};
 use crate::settings::{self, LiveSettings};
 use crate::storage::Storage;
 use crate::transfer;
+use crate::transfers::TransferTracker;
 use crate::tray;
 
 use std::env;
@@ -273,6 +274,7 @@ fn run_with_tray(gui_default_tray: bool) -> Result<(), String> {
         cfg.max_clipboard_bytes,
     ));
     let events = Arc::new(EventHub::new());
+    let transfers = Arc::new(TransferTracker::new(Arc::clone(&events)));
 
     let state = Arc::new(AppState {
         config: cfg.clone(),
@@ -281,6 +283,7 @@ fn run_with_tray(gui_default_tray: bool) -> Result<(), String> {
         clipboard,
         events: Arc::clone(&events),
         live,
+        transfers,
         plane: None,
         guard: None,
     });

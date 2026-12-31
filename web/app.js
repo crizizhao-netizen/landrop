@@ -26,7 +26,8 @@
     fileTargets: {}, // fileId -> peerId（本机定向发送记录，页面刷新后仍能归入对应会话）
     active: MSG_GROUP,
     unread: Object.create(null),
-    uploads: new Map(),
+    uploads: new Map(), // 本机浏览器上传（界面 → 本机服务）进度
+    transfers: new Map(), // 服务器跟踪的文件传输（发送 / 接收）进度
     sending: false,
     started: false,
     sseState: 'connecting',
@@ -51,7 +52,7 @@
   // 同时上传的文件数上限：一次拖入很多文件时排队上传，避免内存、连接与磁盘 IO 被瞬间占满
   var MAX_CONCURRENT_UPLOADS = 2;
   var dragDepth = 0;
-  var uploadZone = null;
+  var transferRenderQueued = false;
   var liveRenderQueued = false;
 
   var AVATAR_GRADIENTS = [
@@ -358,8 +359,23 @@
     });
   }
 
+  function loadTransfers() {
+    return api('/api/transfers').then(function (list) {
+      var next = new Map();
+      (Array.isArray(list) ? list : []).forEach(function (t) {
+        // 快照只恢复进行中的传输；已结束的由 SSE 事件短暂展示，避免刷新后残留
+        if (t && t.id && t.status === 'transferring') next.set(t.id, t);
+      });
+      state.transfers = next;
+      scheduleTransferRender();
+    }).catch(function (err) {
+      if (err && err.unauthorized) throw err;
+      // 传输列表读取失败不影响聊天主流程
+    });
+  }
+
   function refreshAll() {
-    return Promise.all([loadPeers(), loadMessages(), loadFiles()]).then(function () {
+    return Promise.all([loadPeers(), loadMessages(), loadFiles(), loadTransfers()]).then(function () {
       renderAll(true);
     });
   }
@@ -368,7 +384,7 @@
     updateHeader();
     renderConvList();
     renderFeed(!!forceBottom);
-    renderUploads();
+    renderTransferPanel();
   }
 
   /* ============================== 会话与消息归属 ============================== */
@@ -423,7 +439,7 @@
     updateHeader();
     renderConvList();
     renderFeed(true);
-    renderUploads();
+    renderTransferPanel();
     if (dom.messageInput) dom.messageInput.focus();
   }
 
@@ -614,8 +630,6 @@
     });
 
     dom.feed.innerHTML = html;
-    if (uploadZone) dom.feed.appendChild(uploadZone);
-    renderUploadItems();
     if (stick) dom.feed.scrollTop = dom.feed.scrollHeight;
   }
 
@@ -729,45 +743,150 @@
     state.viewerFileId = '';
   }
 
-  /* ============================== 渲染：上传进度 ============================== */
+  /* ============================== 渲染：传输进度面板 ============================== */
+  // 统一展示两类传输：
+  // 1) 本机界面 → 本机服务 的上传（XHR progress，含上传速度）；
+  // 2) 服务器跟踪的 本机 ↔ 对端 文件发送 / 接收（SSE transfer 事件，含实时速度与大小）。
 
-  function ensureUploadZone() {
-    if (!uploadZone) {
-      uploadZone = document.createElement('div');
-      uploadZone.className = 'upload-zone';
-    }
+  function fmtSpeed(bps) {
+    var n = Number(bps) || 0;
+    if (n <= 0) return '';
+    if (n < 1024) return Math.round(n) + ' B/s';
+    if (n < 1048576) return (n / 1024).toFixed(1) + ' KB/s';
+    if (n < 1073741824) return (n / 1048576).toFixed(1) + ' MB/s';
+    return (n / 1073741824).toFixed(2) + ' GB/s';
   }
 
-  function renderUploads() {
-    renderUploadItems();
+  function scheduleTransferRender() {
+    if (transferRenderQueued) return;
+    transferRenderQueued = true;
+    var run = function () {
+      transferRenderQueued = false;
+      renderTransferPanel();
+    };
+    if (window.requestAnimationFrame) window.requestAnimationFrame(run);
+    else window.setTimeout(run, 16);
   }
 
-  function renderUploadItems() {
-    if (!uploadZone) return;
-    // 新增或刷新上传进度时，若用户原本就在底部，则跟随滚动，保证进度卡片可见
-    var stick = nearBottom();
-    var active = state.active;
-    var html = '';
+  function collectTransferRows() {
+    var rows = [];
     state.uploads.forEach(function (u) {
-      if (u.target !== active) return;
-      var failed = u.status === 'error';
-      var done = u.status === 'done';
-      var pct = failed ? 100 : Math.max(0, Math.min(100, u.pct || 0));
-      var note = failed ? (u.note || '上传失败') : done ? '已发送' : ('正在发送 · ' + fmtSize(u.size));
-      var badge = fileCategory(u.name);
-      html += '<div class="msg-row me upload-row"><div class="upload-item' + (failed ? ' error' : '') + '">'
-        + '<div class="upload-top">'
-        + '<span class="file-ico ' + badge.cls + '" style="width:28px;height:28px;border-radius:8px;font-size:9px">' + esc(badge.label) + '</span>'
-        + '<span class="name" title="' + esc(u.name) + '">' + esc(u.name) + '</span>'
-        + '<span class="pct">' + (failed ? '失败' : done ? '完成' : pct + '%') + '</span>'
-        + '</div>'
-        + '<div class="upload-bar"><i style="width:' + pct + '%"></i></div>'
-        + '<div class="upload-note">' + esc(note) + '</div>'
-        + '</div></div>';
+      var total = u.total || u.size || 0;
+      var status = u.status === 'error' ? 'failed' : (u.status === 'done' ? 'done' : 'active');
+      var target = u.target;
+      var peerLabel;
+      if (target && target !== MSG_GROUP) {
+        var tp = state.peers.get(target);
+        peerLabel = '发送给 ' + ((tp && tp.name) || '私聊');
+      } else {
+        peerLabel = '发送到群聊';
+      }
+      rows.push({
+        name: u.name || '未命名文件',
+        kind: 'upload',
+        total: total,
+        done: status === 'done' ? total : (u.loaded || 0),
+        pct: status === 'done' ? 100 : (u.pct || 0),
+        speed: Number(u.speed) || 0,
+        status: status,
+        peerLabel: peerLabel,
+        note: u.note || ''
+      });
     });
-    uploadZone.innerHTML = html;
-    if (uploadZone.parentNode !== dom.feed) dom.feed.appendChild(uploadZone);
-    if (stick) dom.feed.scrollTop = dom.feed.scrollHeight;
+    state.transfers.forEach(function (t) {
+      var total = Number(t.total) || 0;
+      var done = Number(t.done) || 0;
+      if (total > 0 && done > total) done = total;
+      var status = t.status === 'failed' ? 'failed' : (t.status === 'done' ? 'done' : 'active');
+      var pct = status === 'done' ? 100 : (total > 0 ? Math.floor(done / total * 100) : 0);
+      var receive = t.direction === 'receive';
+      rows.push({
+        name: t.name || '文件',
+        kind: receive ? 'receive' : 'send',
+        total: total,
+        done: done,
+        pct: pct,
+        speed: Number(t.speed) || 0,
+        status: status,
+        peerLabel: receive
+          ? ('来自 ' + (t.peer_name || '对方'))
+          : (t.peer_name ? ('发送给 ' + t.peer_name) : '局域网群聊'),
+        note: t.error || ''
+      });
+    });
+    // 进行中的排在前面，已结束的排在后面（同状态保持插入顺序）
+    rows.sort(function (a, b) {
+      return (a.status === 'active' ? 0 : 1) - (b.status === 'active' ? 0 : 1);
+    });
+    return rows;
+  }
+
+  function renderTransferPanel() {
+    if (!dom.transferPanel) return;
+    var rows = collectTransferRows();
+    if (!rows.length) {
+      if (!dom.transferPanel.classList.contains('hidden')) dom.transferPanel.classList.add('hidden');
+      if (dom.transferPanel.innerHTML) dom.transferPanel.innerHTML = '';
+      return;
+    }
+    var html = '';
+    rows.forEach(function (r) {
+      var failed = r.status === 'failed';
+      var done = r.status === 'done';
+      var pct = failed ? 100 : Math.max(0, Math.min(100, done ? 100 : (r.pct || 0)));
+      var badge = r.kind === 'receive' ? '接收' : '发送';
+      var badgeCls = r.kind === 'receive' ? 'transfer-badge receive' : 'transfer-badge';
+      var cat = fileCategory(r.name);
+      var pctText = failed ? '失败' : done ? '完成' : (pct + '%');
+      var detail;
+      if (failed) {
+        detail = '传送失败' + (r.note ? '：' + r.note : '');
+      } else if (done) {
+        detail = '已完成 · ' + fmtSize(r.total) + (r.speed > 0 ? ' · 平均 ' + fmtSpeed(r.speed) : '');
+      } else {
+        detail = '传送中 · ' + fmtSize(r.done) + ' / ' + fmtSize(r.total)
+          + (r.speed > 0 ? ' · ' + fmtSpeed(r.speed) : '');
+      }
+      html += '<div class="transfer-item' + (failed ? ' error' : '') + (done ? ' done' : '') + '">'
+        + '<div class="transfer-top">'
+        + '<span class="file-ico ' + cat.cls + ' transfer-ico" aria-hidden="true">' + esc(cat.label) + '</span>'
+        + '<span class="' + badgeCls + '">' + badge + '</span>'
+        + '<span class="transfer-name" title="' + esc(r.name) + '">' + esc(r.name) + '</span>'
+        + '<span class="transfer-pct">' + esc(pctText) + '</span>'
+        + '</div>'
+        + '<div class="transfer-bar"><i style="width:' + pct + '%"></i></div>'
+        + '<div class="transfer-note">'
+        + '<span class="transfer-detail" title="' + esc(detail) + '">' + esc(detail) + '</span>'
+        + '<span class="transfer-peer" title="' + esc(r.peerLabel) + '">' + esc(r.peerLabel) + '</span>'
+        + '</div>'
+        + '</div>';
+    });
+    dom.transferPanel.innerHTML = html;
+    dom.transferPanel.classList.remove('hidden');
+  }
+
+  // SSE `transfer`：更新传输进度；完成 / 失败后短暂保留提示再自动移除
+  function onTransferEvent(t) {
+    if (!t || !t.id) return;
+    if (t.status === 'done') {
+      window.setTimeout(function () {
+        var cur = state.transfers.get(t.id);
+        if (cur && cur.status === 'done') {
+          state.transfers.delete(t.id);
+          scheduleTransferRender();
+        }
+      }, 1400);
+    } else if (t.status === 'failed') {
+      window.setTimeout(function () {
+        var cur = state.transfers.get(t.id);
+        if (cur && cur.status === 'failed') {
+          state.transfers.delete(t.id);
+          scheduleTransferRender();
+        }
+      }, 6000);
+    }
+    state.transfers.set(t.id, t);
+    scheduleTransferRender();
   }
 
   /* ============================== 发送文字 ============================== */
@@ -836,6 +955,7 @@
   /* ============================== 文件上传 ============================== */
 
   function uploadFiles(fileList) {
+    if (!state.started || state.exited) return;
     var files = Array.prototype.slice.call(fileList || []);
     if (!files.length) return;
     files.forEach(function (f) { uploadQueue.push(f); });
@@ -883,28 +1003,68 @@
     }
   }
 
-  function handlePasteImages(e) {
-    var cd = e.clipboardData;
+  // 粘贴文件名判定：截图 / 匿名位图在剪贴板里通常叫 "image.png" 或没有名字；
+  // 从资源管理器复制的真实文件保留原文件名。仅匿名图片改成带时间戳的「截图-…」名称。
+  var GENERIC_CLIPBOARD_IMAGE_NAMES = /^(image|blob|untitled)(\.(png|jpe?g|gif|webp|bmp|ico))?$/i;
+
+  function normalizePastedFile(file, seq) {
+    var type = String(file.type || '').toLowerCase();
+    var rawName = String(file.name || '').trim();
+    var isImage = isImageMime(type) || /\.(png|jpe?g|gif|webp|bmp|ico)$/i.test(rawName);
+    if (isImage && (!rawName || GENERIC_CLIPBOARD_IMAGE_NAMES.test(rawName))) {
+      return renamePastedImage(file, type || 'image/png', seq);
+    }
+    if (!rawName) {
+      var sub = type.split('/')[1] ? type.split('/')[1].replace(/[^a-z0-9]/g, '') : '';
+      var name = '粘贴文件-' + stampNow() + (seq ? '-' + (seq + 1) : '') + '.' + (sub || 'bin');
+      try {
+        return new File([file], name, { type: file.type || 'application/octet-stream', lastModified: Date.now() });
+      } catch (e) {
+        try { file.name = name; } catch (e2) { /* 忽略 */ }
+        return file;
+      }
+    }
+    return file;
+  }
+
+  // 粘贴发送：支持任意文件（资源管理器里复制文件后 Ctrl+V）、图片与截图（Win+Shift+S 等）。
+  // 纯文字 / 富文本（如 Excel 单元格）没有文件项，继续走浏览器默认粘贴到输入框。
+  function handlePasteFiles(e) {
+    if (!state.started || state.exited) return;
+    var cd = e.clipboardData || window.clipboardData;
     if (!cd) return;
-    var files = [];
+    var raw = [];
     if (cd.items && cd.items.length) {
       for (var i = 0; i < cd.items.length; i++) {
         var it = cd.items[i];
-        if (it && it.kind === 'file' && isImageMime(it.type)) {
+        if (it && it.kind === 'file') {
           var f = it.getAsFile();
-          if (f) files.push(renamePastedImage(f, it.type, files.length));
+          if (f) raw.push(f);
         }
       }
-    } else if (cd.files && cd.files.length) {
+    }
+    if (!raw.length && cd.files && cd.files.length) {
       for (var j = 0; j < cd.files.length; j++) {
-        var cf = cd.files[j];
-        if (cf && isImageMime(cf.type)) files.push(renamePastedImage(cf, cf.type, files.length));
+        if (cd.files[j]) raw.push(cd.files[j]);
       }
     }
-    if (!files.length) return; // 普通文字粘贴走浏览器默认行为
+    if (!raw.length) return; // 纯文字粘贴走浏览器默认行为
     e.preventDefault();
+    var files = raw.map(function (f, idx) { return normalizePastedFile(f, idx); });
     uploadFiles(files);
-    showToast('正在发送粘贴的图片（' + files.length + ' 张）…', 'info', 1800);
+    var imageCount = 0;
+    files.forEach(function (f) {
+      if (isImageMime(f.type) || /\.(png|jpe?g|gif|webp|bmp|ico)$/i.test(f.name || '')) imageCount++;
+    });
+    var tip;
+    if (imageCount === files.length) {
+      tip = '正在发送粘贴的图片（' + files.length + ' 张）…';
+    } else if (files.length === 1) {
+      tip = '正在发送粘贴的文件「' + files[0].name + '」…';
+    } else {
+      tip = '正在发送粘贴的 ' + files.length + ' 个文件…';
+    }
+    showToast(tip, 'info', 1800);
   }
 
   function uploadOne(file, onSlotDone) {
@@ -917,9 +1077,13 @@
     if (!state.health) { showToast('尚未连接到 LanDrop 服务', 'error'); releaseSlot(); return; }
     var id = 'up_' + (++uploadSeq) + '_' + Date.now().toString(36);
     var target = state.active;
-    var item = { id: id, name: file.name || 'unnamed', size: file.size || 0, target: target, pct: 0, status: 'uploading', note: '', xhr: null };
+    var item = {
+      id: id, name: file.name || 'unnamed', size: file.size || 0, target: target,
+      total: file.size || 0, loaded: 0, pct: 0, speed: 0, status: 'uploading', note: '', xhr: null,
+      startedAt: Date.now(), _lastT: 0, _lastLoaded: 0, _lastRender: 0
+    };
     state.uploads.set(id, item);
-    renderUploadItems();
+    scheduleTransferRender();
 
     var xhr = new XMLHttpRequest();
     item.xhr = xhr;
@@ -933,9 +1097,28 @@
     xhr.setRequestHeader('X-Target-Peer', target);
 
     xhr.upload.onprogress = function (ev) {
-      if (ev.lengthComputable && ev.total > 0) {
-        item.pct = Math.floor(ev.loaded / ev.total * 100);
-        renderUploadItems();
+      if (!(ev.lengthComputable && ev.total > 0)) return;
+      var now = Date.now();
+      if (ev.total > 0) item.total = ev.total;
+      if (ev.loaded > item.loaded) {
+        if (!item._lastT) {
+          item._lastT = now;
+          item._lastLoaded = ev.loaded;
+        } else {
+          var dt = (now - item._lastT) / 1000;
+          if (dt >= 0.08) {
+            var inst = (ev.loaded - item._lastLoaded) / dt;
+            item.speed = item.speed > 0 ? (item.speed * 0.65 + inst * 0.35) : inst;
+            item._lastT = now;
+            item._lastLoaded = ev.loaded;
+          }
+        }
+        item.loaded = ev.loaded;
+      }
+      item.pct = Math.floor(ev.loaded / ev.total * 100);
+      if (now - item._lastRender >= 80) {
+        item._lastRender = now;
+        scheduleTransferRender();
       }
     };
 
@@ -946,7 +1129,10 @@
       if (xhr.status === 200 && data && data.id) {
         item.status = 'done';
         item.pct = 100;
-        renderUploadItems();
+        item.loaded = item.size;
+        var secs = Math.max(0.001, (Date.now() - item.startedAt) / 1000);
+        item.speed = item.size > 0 ? item.size / secs : 0;
+        scheduleTransferRender();
         if (!isGroupConv(target)) {
           state.fileTargets[data.id] = target;
           saveTargets();
@@ -965,11 +1151,11 @@
         showToast(tip, 'success', 2600);
         window.setTimeout(function () {
           state.uploads.delete(id);
-          renderUploadItems();
+          scheduleTransferRender();
         }, 900);
       } else if (xhr.status === 401) {
         state.uploads.delete(id);
-        renderUploadItems();
+        scheduleTransferRender();
         if (IS_PRO) handleLocked();
         else showAuthModal();
       } else {
@@ -991,11 +1177,12 @@
   function failUpload(item, message) {
     item.status = 'error';
     item.note = message;
-    renderUploadItems();
+    item.speed = 0;
+    scheduleTransferRender();
     showToast('「' + item.name + '」上传失败：' + message, 'error', 3600);
     window.setTimeout(function () {
       state.uploads.delete(item.id);
-      renderUploadItems();
+      scheduleTransferRender();
     }, 5200);
   }
 
@@ -1277,6 +1464,11 @@
       if (!meta || !meta.id) return;
       onIncomingFile(meta);
     });
+    es.addEventListener('transfer', function (ev) {
+      var t = safeParse(ev.data);
+      if (!t || !t.id) return;
+      onTransferEvent(t);
+    });
     es.addEventListener('file_deleted', function (ev) {
       var data = safeParse(ev.data);
       if (!data || !data.id) return;
@@ -1513,11 +1705,12 @@
       state.peers = new Map();
       state.fileTargets = {};
       state.uploads.clear();
+      state.transfers = new Map();
       state.unread = Object.create(null);
       state.active = MSG_GROUP;
       if (dom.feed) dom.feed.innerHTML = '';
       if (dom.convList) dom.convList.innerHTML = '';
-      if (uploadZone) uploadZone.innerHTML = '';
+      renderTransferPanel();
       closeViewer();
       if (dom.settingsModal) dom.settingsModal.classList.add('hidden');
       if (dom.pairModal) dom.pairModal.classList.add('hidden');
@@ -1863,7 +2056,6 @@
   function startApp() {
     var already = state.started;
     state.started = true;
-    ensureUploadZone();
     if (already) {
       return refreshAll(true).then(function () {
         connectSSE();
@@ -2144,6 +2336,7 @@
     dom.sendFileBtn = $('send-file-btn');
     dom.clearConvBtn = $('clear-conv-btn');
     dom.feed = $('messages-feed');
+    dom.transferPanel = $('transfer-panel');
     dom.attachBtn = $('attach-btn');
     dom.sendImageBtn = $('send-image-btn');
     dom.composerHint = $('composer-hint');
@@ -2324,7 +2517,7 @@
       if (files && files.length) uploadFiles(files);
       dom.imageInput.value = '';
     });
-    document.addEventListener('paste', handlePasteImages);
+    document.addEventListener('paste', handlePasteFiles);
 
     if (dom.viewerCloseBtn) dom.viewerCloseBtn.addEventListener('click', closeViewer);
     if (dom.imageViewer) dom.imageViewer.addEventListener('click', function (e) {
@@ -2451,6 +2644,7 @@
   }
 
   function dragHasFiles(e) {
+    if (!state.started || state.exited) return false;
     var dt = e.dataTransfer;
     if (!dt) return false;
     var types = dt.types;

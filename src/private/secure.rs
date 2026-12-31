@@ -19,6 +19,7 @@ use super::ProContext;
 use crate::protocol::{
     generate_id, json_escape, now_secs, parse_json, sha256_hex, JsonValue, SseEvent, TextMessage,
 };
+use crate::transfers::{Direction, ProgressReader};
 
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
@@ -957,23 +958,39 @@ fn handle_rpc_file(
         ctx.config.device_id.as_str()
     };
     let expected = if sha.is_empty() { None } else { Some(sha) };
+    let transfer_id = ctx.transfers.begin(
+        Direction::Receive,
+        name,
+        size,
+        peer_id,
+        from_name,
+        "",
+    );
     let (result, remaining) = {
-        let mut reader = FrameReader::new(conn, size);
+        let mut reader = ProgressReader::new(
+            FrameReader::new(conn, size),
+            Some((Arc::clone(&ctx.transfers), transfer_id.clone())),
+        );
         let res = ctx
             .storage
             .save_stream(name, size, &mut reader, peer_id, from_name, to_id, expected);
-        (res, reader.remaining)
+        (res, reader.into_inner().remaining)
     };
     match result {
         Ok(meta) => {
             if remaining != 0 {
+                ctx.transfers.fail(&transfer_id, "file size mismatch");
                 return err_reply("file size mismatch");
             }
+            ctx.transfers.finish(&transfer_id, &meta.id);
             ctx.events
                 .publish(SseEvent::new("file_ready", meta.to_json()));
             ok_reply(&format!("\"file\":{}", meta.to_json()))
         }
-        Err(e) => err_reply(&e),
+        Err(e) => {
+            ctx.transfers.fail(&transfer_id, &e);
+            err_reply(&e)
+        }
     }
 }
 
@@ -1082,6 +1099,41 @@ pub fn send_file_to_peer(
     private_to: &str,
     path: &Path,
 ) -> Result<(), String> {
+    let peer_name = ctx
+        .trust
+        .get(peer_id)
+        .map(|p| p.name)
+        .unwrap_or_default();
+    let transfer_id = ctx
+        .transfers
+        .begin(Direction::Send, meta_name, size, peer_id, &peer_name, "");
+    let result = send_file_to_peer_inner(
+        ctx,
+        peer_id,
+        meta_name,
+        sha256,
+        size,
+        private_to,
+        path,
+        &transfer_id,
+    );
+    match &result {
+        Ok(()) => ctx.transfers.finish(&transfer_id, ""),
+        Err(e) => ctx.transfers.fail(&transfer_id, e),
+    }
+    result
+}
+
+fn send_file_to_peer_inner(
+    ctx: &ProContext,
+    peer_id: &str,
+    meta_name: &str,
+    sha256: &str,
+    size: u64,
+    private_to: &str,
+    path: &Path,
+    transfer_id: &str,
+) -> Result<(), String> {
     let peer = ctx
         .trust
         .get(peer_id)
@@ -1117,6 +1169,7 @@ pub fn send_file_to_peer(
         }
         conn.write_frame(TYPE_FILE_CHUNK, &buf[..n])?;
         sent = sent.saturating_add(n as u64);
+        ctx.transfers.advance(transfer_id, sent);
     }
     if sent != size {
         return Err("文件大小在传输期间发生变化".to_string());

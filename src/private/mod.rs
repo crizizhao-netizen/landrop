@@ -21,6 +21,7 @@ use crate::protocol::{generate_id, now_secs, PeerInfo, SseEvent, TextMessage};
 use crate::server::{AppState, EventHub, PeerPlane};
 use crate::settings::LiveSettings;
 use crate::storage::Storage;
+use crate::transfers::TransferTracker;
 
 use auth::AuthManager;
 use identity::{Identity, PairingManager, TrustStore, TrustedDevice};
@@ -42,6 +43,8 @@ pub struct ProContext {
     pub live: Arc<LiveSettings>,
     pub clipboard: Arc<ClipboardBridge>,
     pub events: Arc<EventHub>,
+    /// 文件传输进度跟踪（加密发送 / 接收），与共享 HTTP 状态共用同一实例
+    pub transfers: Arc<TransferTracker>,
 }
 
 impl ProContext {
@@ -63,6 +66,7 @@ impl ProContext {
             cfg.max_clipboard_bytes,
         ));
         let events = Arc::new(EventHub::new());
+        let transfers = Arc::new(TransferTracker::new(Arc::clone(&events)));
         Ok(Arc::new(Self {
             config: cfg,
             listen_port,
@@ -74,6 +78,7 @@ impl ProContext {
             live,
             clipboard,
             events,
+            transfers,
         }))
     }
 
@@ -103,6 +108,7 @@ impl ProContext {
             clipboard: Arc::clone(&self.clipboard),
             events: Arc::clone(&self.events),
             live: Arc::clone(&self.live),
+            transfers: Arc::clone(&self.transfers),
             plane: Some(plane),
             guard: Some(guard),
         })

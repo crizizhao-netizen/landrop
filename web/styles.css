@@ -684,26 +684,50 @@ button { cursor: pointer; }
 }
 .img-actions { flex: none; display: flex; gap: 6px; }
 
-/* 上传进度卡片 */
-.upload-zone { display: flex; flex-direction: column; }
-.msg-row.upload-row { margin-top: 12px; }
-.upload-item {
-  min-width: 236px;
-  max-width: 320px;
-  padding: 10px 12px;
-  border-radius: 14px;
-  background: #fff;
-  border: 1px solid rgba(16, 24, 40, 0.05);
-  box-shadow: var(--shadow-sm);
+/* 传输进度面板（上传 / 局域网发送 / 接收：传送中 · 速度 · 已传/总大小） */
+.transfer-panel {
+  flex: none;
+  margin: 0 16px 8px;
   display: flex;
   flex-direction: column;
-  gap: 7px;
+  gap: 6px;
+  max-height: 190px;
+  overflow-y: auto;
+  padding-right: 2px;
 }
-.upload-top { display: flex; align-items: center; gap: 8px; font-size: 12.5px; font-weight: 600; }
-.upload-top .name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.upload-top .pct { flex: none; font-size: 11.5px; color: var(--accent-dark); font-variant-numeric: tabular-nums; }
-.upload-bar { height: 5px; border-radius: 999px; background: #e8ecf4; overflow: hidden; }
-.upload-bar > i {
+.transfer-item {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 12px;
+  border-radius: 12px;
+  background: #fff;
+  border: 1px solid var(--line);
+  box-shadow: var(--shadow-sm);
+}
+.transfer-top { display: flex; align-items: center; gap: 8px; min-width: 0; font-size: 12.5px; }
+.transfer-ico { width: 26px; height: 26px; border-radius: 8px; font-size: 9px; }
+.transfer-badge {
+  flex: none;
+  padding: 1px 6px;
+  border-radius: 6px;
+  background: var(--accent-soft);
+  color: var(--accent-dark);
+  font-size: 10.5px;
+  font-weight: 600;
+}
+.transfer-badge.receive { background: #e6f6ec; color: #1e7a4b; }
+.transfer-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 600;
+}
+.transfer-pct { flex: none; font-size: 11.5px; color: var(--accent-dark); font-variant-numeric: tabular-nums; }
+.transfer-bar { height: 5px; border-radius: 999px; background: #e8ecf4; overflow: hidden; }
+.transfer-bar > i {
   display: block;
   width: 0;
   height: 100%;
@@ -711,9 +735,35 @@ button { cursor: pointer; }
   background: linear-gradient(90deg, #5a8bff, #2f6bff);
   transition: width 0.12s linear;
 }
-.upload-item.error .upload-bar > i { background: var(--danger); }
-.upload-item.error .upload-top .pct { color: var(--danger); }
-.upload-note { font-size: 11px; color: var(--text-3); }
+.transfer-note {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 11px;
+  color: var(--text-3);
+}
+.transfer-detail {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+.transfer-peer {
+  flex: none;
+  max-width: 45%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.transfer-item.done .transfer-bar > i { background: linear-gradient(90deg, #4ad28a, #1fa463); }
+.transfer-item.done .transfer-pct { color: #1e7a4b; }
+.transfer-item.error { border-color: rgba(229, 72, 77, 0.35); }
+.transfer-item.error .transfer-bar > i { background: var(--danger); }
+.transfer-item.error .transfer-pct { color: var(--danger); }
+.transfer-item.error .transfer-detail { color: var(--danger); }
 
 /* 输入区 */
 .composer {

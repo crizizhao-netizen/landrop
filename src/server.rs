@@ -10,6 +10,7 @@ use crate::protocol::{
 use crate::settings::{self, LiveSettings};
 use crate::storage::Storage;
 use crate::transfer;
+use crate::transfers::{Direction, ProgressReader, TransferTracker};
 use crate::web;
 
 use std::collections::BTreeMap;
@@ -75,6 +76,8 @@ pub struct AppState {
     pub events: Arc<EventHub>,
     /// 可在界面「设置」中热更新的轻量设置（设备显示名）
     pub live: Arc<LiveSettings>,
+    /// 文件传输进度跟踪（发送 / 接收的已传字节、速度、状态），通过 SSE `transfer` 事件实时推送
+    pub transfers: Arc<TransferTracker>,
     /// 可选设备平面：纯享版使用「可信设备 + 端到端加密通道」，简洁版为 None（discovery + transfer）。
     pub plane: Option<Arc<dyn PeerPlane>>,
     /// 可选守护层：纯享版负责「仅回环 + 启动令牌 + 主密码会话」与专属路由，简洁版为 None。
@@ -679,6 +682,11 @@ fn handle_connection(state: Arc<AppState>, stream: TcpStream) {
             let body = format!("[{}]", items.join(","));
             let _ = write_json(reader.get_mut(), "200 OK", &body);
         }
+        ("GET", "/api/transfers") => {
+            let items = state.transfers.snapshot();
+            let body = format!("[{}]", items.join(","));
+            let _ = write_json(reader.get_mut(), "200 OK", &body);
+        }
         ("POST", "/api/files/upload") => {
             handle_file_upload(&state, &req, &mut reader);
         }
@@ -925,7 +933,15 @@ pub(crate) fn deliver_file_to_peer(
         } else {
             None
         };
-        transfer::push_file_to_peer(
+        let transfer_id = state.transfers.begin(
+            Direction::Send,
+            &meta.name,
+            meta.size,
+            &peer.device_id,
+            &peer.name,
+            &meta.id,
+        );
+        let result = transfer::push_file_to_peer_with_progress(
             peer,
             path,
             &meta.name,
@@ -935,8 +951,18 @@ pub(crate) fn deliver_file_to_peer(
             auth_token(&state.config),
             private_to,
             state.config.http_port,
-        )
-        .map(|_| ())
+            |sent| state.transfers.advance(&transfer_id, sent),
+        );
+        match result {
+            Ok(_) => {
+                state.transfers.finish(&transfer_id, &meta.id);
+                Ok(())
+            }
+            Err(e) => {
+                state.transfers.fail(&transfer_id, &e);
+                Err(e)
+            }
+        }
     }
 }
 
@@ -1798,7 +1824,28 @@ fn handle_file_upload(
         }
     }
 
-    let mut body_reader = (&mut *reader).take(content_length);
+    let body_reader = (&mut *reader).take(content_length);
+    // 仅对其它设备（中继 / 局域网其它电脑）发来的文件跟踪接收进度：
+    // 本机界面上传由浏览器 XHR 自己显示 上传中 / 速度 / 大小，避免同一次传输出现两行
+    let track_receive = from_id != state.config.device_id;
+    let receive_id = if track_receive {
+        Some(state.transfers.begin(
+            Direction::Receive,
+            &original_name,
+            content_length,
+            &from_id,
+            &from_name,
+            "",
+        ))
+    } else {
+        None
+    };
+    let mut body_reader = ProgressReader::new(
+        body_reader,
+        receive_id
+            .clone()
+            .map(|id| (Arc::clone(&state.transfers), id)),
+    );
     let meta = match state.storage.save_stream(
         &original_name,
         content_length,
@@ -1810,10 +1857,16 @@ fn handle_file_upload(
     ) {
         Ok(m) => m,
         Err(e) => {
+            if let Some(id) = &receive_id {
+                state.transfers.fail(id, &e);
+            }
             let _ = write_error(reader.get_mut(), "400 Bad Request", &e);
             return;
         }
     };
+    if let Some(id) = &receive_id {
+        state.transfers.finish(id, &meta.id);
+    }
 
     state
         .events

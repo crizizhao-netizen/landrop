@@ -561,6 +561,23 @@ fn pro_pairing_and_end_to_end_encrypted_transfer() {
     let (_, saved) = a.ctx.storage.get_file(&meta.id).expect("文件保存路径");
     assert_eq!(fs::read(&saved).unwrap(), payload, "落盘内容应与原文一致");
 
+    // 传输进度：发送方记录 send/done，接收方记录 receive/done（含总大小，供界面显示传送中 / 速度 / 大小）
+    let b_snap = b.ctx.transfers.snapshot();
+    assert!(
+        b_snap.iter().any(|s| s.contains("payload.bin")
+            && s.contains("\"direction\":\"send\"")
+            && s.contains("\"status\":\"done\"")),
+        "发送方缺少传输进度记录: {b_snap:?}"
+    );
+    let a_snap = a.ctx.transfers.snapshot();
+    assert!(
+        a_snap.iter().any(|s| s.contains("payload.bin")
+            && s.contains("\"direction\":\"receive\"")
+            && s.contains("\"status\":\"done\"")
+            && s.contains("\"total\":204800")),
+        "接收方缺少传输进度记录: {a_snap:?}"
+    );
+
     // 定向私聊文件：private_to 指向 A 时 to_id 记为 A
     let dm_path = b.root.join("dm.txt");
     fs::write(&dm_path, b"direct message file").unwrap();
@@ -672,7 +689,11 @@ fn pro_sse_requires_session_and_closes_when_locked() {
     assert!(acc.contains("200 OK"), "SSE 应返回 200：{acc}");
     assert!(acc.contains("text/event-stream"), "SSE 应返回事件流：{acc}");
 
-    // 推送事件（重试若干次，避免服务端尚未完成 subscribe 的竞态）
+    // 推送事件（重试若干次，避免服务端尚未完成 subscribe 的竞态；
+    // 用短读超时，避免一次空读阻塞整个重试窗口）
+    stream
+        .set_read_timeout(Some(Duration::from_millis(250)))
+        .unwrap();
     let deadline = Instant::now() + Duration::from_secs(6);
     let mut pushed = 0;
     while Instant::now() < deadline && !acc.contains("probe-1") {

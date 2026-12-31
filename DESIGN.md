@@ -567,3 +567,40 @@ landrop/
 - 纯享版不提供离线消息队列、断点续传、跨网段/中继、手机端与网页端（与简洁版一致）；主密码忘记只能删除 `auth.json` 重置；`identity.key` 绑定当前 Windows 用户（换机/换用户需重新配对）。
 - 自动锁定超时目前由 `AuthManager` 的会话最后活跃时间与 5–240 分钟配置控制（单测覆盖配置持久化与改密失效；超时路径由集成测试用 `logout` 等价验证 SSE 断开）。
 - 未做：多设备间可信设备列表同步、配对二维码、硬件密钥/生物识别解锁、按会话的端到端加密密钥轮换。
+
+### 10.11 v0.3.1 文件传输实时进度（传送中 / 速度 / 大小）与粘贴任意文件 / 截图
+
+#### 背景
+
+v0.3.0 及之前，界面只在「浏览器 → 本机服务」上传阶段显示百分比进度；文件落盘后真正耗时的是「本机 → 对端」的局域网发送 / 端到端加密发送，以及接收端的落盘过程，界面上却直接出现文件卡片、没有任何「传送中 / 速度 / 大小」反馈。同时 `Ctrl+V` 只接受图片，资源管理器里复制的任意文件无法粘贴发送。
+
+#### 设计
+
+1. **传输跟踪器（`src/transfers.rs`）**：`TransferTracker` 持有 `Arc<EventHub>` + `Mutex<HashMap<id, Entry>>`，每条传输记录 `direction(send|receive)`、`name`、`total`、`done`、`speed`、`status(transferring|done|failed)`、`peer_id/peer_name`、`error`；`begin / advance / finish / fail` 四个操作，`advance` 每 60 ms 采样一次瞬时速度并做 0.65/0.35 指数平滑，SSE `transfer` 事件按 120 ms 节流推送（约 8 帧/秒），完成/失败条目保留 3 s / 8 s 后由下一次操作清理，内存有界；`snapshot()` 供 `GET /api/transfers` 恢复页面刷新 / 断线重连后的进行中条目。
+2. **接收端进度复用 `ProgressReader`**：包装任意 `Read`，每读到一块数据推进 `done` 并调用 `tracker.advance`；简洁版 `handle_file_upload` 包住 `Take<&mut BufReader<TcpStream>>`（仅当 `X-From-Id != 本机 device_id` 时启用，避免本机界面上传出现重复两行），纯享版 `handle_rpc_file` 包住 `FrameReader`（加密帧明文计数）。
+3. **发送端进度钩子**：简洁版 `push_file_to_peer_with_progress` 在每写入 64 KB 后回调已发送字节数，`deliver_file_to_peer` 用其驱动 tracker（每台目标设备一条传输）；纯享版 `send_file_to_peer` 拆为外层（`begin` + 结果匹配 `finish/fail`）与 `send_file_to_peer_inner`（每写一帧 `advance`）。
+4. **AppState / ProContext 共享同一 tracker**：简洁版在 `app.rs` 创建；纯享版在 `ProContext::new` 创建并注入 `build_app_state`，UI SSE 与加密传输共用同一 `EventHub` 与 `TransferTracker`，因此锁屏后自动锁定会随 SSE 断开而停止推送。
+5. **前端统一传输面板**：`index.html` 在聊天流与输入框之间新增 `#transfer-panel`；`app.js` 把本机 XHR 上传（`state.uploads`，计算上传速度与平均速度）与服务端 `state.transfers` 合并渲染为统一卡片：方向标签（发送/接收）、文件名、百分比、进度条、`传送中 · 已传 / 总大小 · 速度`、`发送给 X / 来自 X`；完成后短暂显示 `已完成 · 总大小 · 平均速度`（1.4 s）再自动移除，失败显示原因（6 s）；`requestAnimationFrame` 合并刷新，不重绘聊天流。
+6. **粘贴任意文件与截图**：`handlePasteFiles` 读取 `clipboardData.items` 中所有 `kind === 'file'` 项（回退 `clipboardData.files`），不再限制图片 MIME；`normalizePastedFile` 仅对匿名位图（`image.png` / `blob` / 无名字）重命名为 `截图-时间.png`，资源管理器复制的真实文件保留原名（无名字时生成 `粘贴文件-时间.ext`）；纯文字/富文本仍走浏览器默认粘贴。未解锁 / 未启动 / 已退出时不接受粘贴与拖拽上传。
+7. **未改动隐私与安全边界**：全局剪贴板自动同步仍只处理纯文本且默认关闭；粘贴走浏览器剪贴板事件，不新增系统剪贴板读取；纯享版 `GET /api/transfers` 仍受 `ProGuard` 的启动 Cookie + 会话校验保护，未解锁返回 401。
+
+#### 新增 / 修改文件
+
+- 新增 `src/transfers.rs`（含 3 个单元测试：状态流转与事件、`ProgressReader` 计数、未跟踪透传）；
+- `src/lib.rs` 导出 `transfers`；`src/server.rs` 增加 `AppState.transfers`、`GET /api/transfers`、`deliver_file_to_peer` 与 `handle_file_upload` 进度钩子；`src/transfer.rs` 新增 `push_file_to_peer_with_progress`；
+- `src/app.rs`、`src/private/mod.rs`、`src/private/secure.rs` 接入 tracker；`tests/integration_tests.rs` 新增 `file_transfer_progress_events_and_snapshot_api` 并扩展内嵌前端契约断言；`tests/private_tests.rs` 在加密文件传输后断言两端 `done` 进度记录；
+- `web/index.html`、`web/app.js`、`web/styles.css`：传输面板、SSE `transfer`、统一上传/发送/接收进度、粘贴任意文件与截图；
+- `Cargo.toml` 版本 0.3.1；`.gitignore` 忽略 `/dist/data-pro/`、`/dist/downloads-pro/`。
+
+#### 验证结果（v0.3.1）
+
+- `cargo check --offline --all-targets` 与 `cargo check --offline --features private --all-targets`：0 错误、0 警告；`node --check web/app.js` 通过。
+- `cargo test --offline`：简洁版 49 单元 + 28 集成全部通过；`cargo test --offline --features private`：63 单元（含 14 个 `private::`）+ 28 集成 + 4 纯享版集成全部通过。
+- release 构建并覆盖 `dist/`：`landrop.exe` / `landropw.exe` 967,168 B，`landrop-pro.exe` / `landropw-pro.exe` 1,189,888 B，`target/release` 与 `dist/` md5 一致。
+- 实机冒烟（`dist/landrop.exe --no-window --port 18096`，版本 0.3.1）：以 `curl --limit-rate 80k` 模拟对端上传 2 MiB 文件，`GET /api/transfers` 返回 `[{"direction":"receive","name":"demo-2mb.zip","total":2097152,"done":491520,"speed":80073,"status":"transferring","peer_name":"测试电脑",…}]`，上传结束后返回 `[]`（完成条目按保留期清理），说明接收进度、总量与速度计算正确。
+
+#### 边界
+
+- 传输面板只在文件实际开始收发后出现；目标设备离线时只有上传阶段的短暂进度（完成后文件卡片仍在，供对方上线后手动查看/重试）。
+- 速度在传输中为滑动平均（约 60 ms 采样），完成时显示全程平均速度；小文件可能因耗时过短只显示平均速度。
+- 粘贴依赖浏览器 `clipboardData`：Chrome/Edge 支持资源管理器复制文件与截图；文件夹粘贴会按浏览器提供的文件列表处理（可能只包含文件不含目录结构），复杂目录仍建议打包压缩；全局自动剪贴板同步仍不支持图片/文件（见 §10.7 隐私约定）。

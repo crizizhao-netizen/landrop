@@ -2,6 +2,8 @@
 /dist/*.pdb
 /dist/data/
 /dist/downloads/
+/dist/data-pro/
+/dist/downloads-pro/
 /data/
 /downloads/
 *.log
