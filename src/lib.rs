@@ -8,6 +8,8 @@ pub mod clipboard;
 pub mod config;
 pub mod discovery;
 pub mod protocol;
+#[cfg(feature = "private")]
+pub mod private;
 pub mod runtime;
 pub mod server;
 pub mod settings;

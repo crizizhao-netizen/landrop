@@ -518,3 +518,52 @@ landrop/
 - `cargo build --release --offline`：`landrop.exe` 889,856 字节（子系统 3）、`landropw.exe` 890,368 字节（子系统 2）。
 - 实机验证：`/api/health` 返回 `version: 0.2.0`；`/api/settings` 返回目录与占用统计；修改目录后新上传文件落到新保存目录且 `cache/tmp` 无 `.part` 残留；把保存目录设为数据目录返回 400；`clear-cache` 删除 `ui-profile/Cache`、保留 `Default/Prefs`；重启后沿用 `settings.json` 中的新目录；`data/ui-profile` 已自动迁移到 `data/cache/ui-profile`；Edge 应用窗口进程使用新的 `--user-data-dir` 与低占用参数。
 - 边界：设置接口仅本机可用；不提供远程修改；清理缓存不会删除接收文件、设备 ID、日志与设置；跨盘移动失败时退回复制。
+
+### 10.10 v0.3.0 纯享版：仅桌面端 · 主密码 · 设备配对 · 端到端加密
+
+**背景**：用户提出「当前完整版本是简洁版，同时更新设置、其他内容到纯享版，要求登录更加注重隐私安全性；另外当前这个在其它电脑输入 IP 是不是直接就能访问，要更加注重安全性隐私性，按照标准的工程开发、设计模式来设计，就仅仅是桌面版，不能用浏览器访问，包括 UI、结构、功能进行优化，保证效率、提高利用率占用少」。确认的四个选择：① 新增纯享版、保留简洁版；② 本地主密码 + 设备配对码；③ 应用窗口 + 仅本机回环；④ 端到端加密 + 设备鉴权。
+
+**现状回答**：简洁版默认 `open` 模式，同局域网设备在浏览器输入 `http://<IP>:18080` 即可打开完整工作台（仅设置/退出等接口限回环）。纯享版从网络层、界面层、认证层、传输层四处收紧：界面只监听 `127.0.0.1` 随机端口 + 一次性启动令牌；主密码解锁；一次性配对码互信；局域网端口只讲 AES-256-GCM 加密协议。
+
+#### 架构与设计模式
+
+1. **版本分层（Feature 隔离，共享核心）**：`Cargo.toml` 新增 `[features] private = []` 与 `landrop-pro` / `landropw-pro` 两个 bin（`required-features = ["private"]`）；`config.rs` 新增 `Edition{Simple, Private}`、`for_edition`、`load_from_args_for`、`usage_text_for`：简洁版 `data/`/`downloads/`/18080、纯享版 `data-pro/`/`downloads-pro/`/18443，纯享版强制 `discovery=false`、`security_mode=Open`、清空 `pin`。简洁版构建不编入任何 `private` 代码。
+2. **策略 + 依赖倒置（`src/server.rs` 扩展点）**：新增 `trait PeerPlane`（`list_peers`/`online_peers`/`deliver_message`/`deliver_clipboard`/`deliver_file`/`deliver_recall`/`probe_all`/`notify_all_offline`）与 `trait Guard`（`authorize(&req, from_loopback)`、`handle_route(&state, &req, &mut reader)`、`any_session_active()`），`AppState` 增加 `plane: Option<Arc<dyn PeerPlane>>` 与 `guard: Option<Arc<dyn Guard>>`；`handle_connection` 在路由前调用 guard，路由/投递/探测统一经 plane；`deliver_message_to_peer` 等四个 `pub(crate)` 函数让 handler 与 `app.rs` 剪贴板轮询复用同一投递路径；SSE 每轮调用 `guard.any_session_active()`。简洁版保持 `None`，行为不变。
+3. **模块划分（`src/private/`）**：`crypto.rs`（CNG/DPAPI FFI + HMAC/HKDF/PBKDF2/SHA-256）、`identity.rs`（身份密钥、指纹、`PairingManager`、`TrustStore`）、`auth.rs`（`AuthManager`）、`secure.rs`（配对/握手/加密帧/RPC/探测）、`ui.rs`（`ProGuard` + 纯享版专属路由）、`runner.rs`（装配与启动）、`mod.rs`（`ProContext` + `PeerPlane` 实现）。
+4. **CNG 细节**：`BCryptDeriveKey` 的 `RAW_SECRET` 在 ECDH_P256 上返回 `STATUS_NOT_SUPPORTED`，改用 `"TRUNCATE"` 取共享密钥前 32 字节；ECDSA P-256 签名直接对 32 字节 SHA-256 摘要签名（64 字节 `r||s`）；AES-256-GCM 用 `BCRYPT_CHAIN_MODE_GCM` + 12 字节 nonce + 16 字节 tag + AAD；`EccKey` 以 `unsafe impl Send + Sync`（CNG 密钥句柄线程安全）并在 `Drop` 中 `BCryptDestroyKey`。
+5. **身份与信任**：`identity.key` 为 DPAPI 加密的 ECDSA 私钥（熵 `landrop-pro-identity-v1`，绑定当前 Windows 用户），文件存在但解不开时报错不重建；指纹 = `SHA-256(static_pub)` 前 8 字节（`XXXX XXXX XXXX XXXX`）；`trusted.json` 仅存 `device_id/name/static_pub/ip/port/paired_at`。
+6. **协议**：见 README §6.1（PAIR 以配对码为 PSK 的 HMAC 双向确认；HELLO 用固定公钥验签防冒充；HKDF 派生双向密钥；AES-256-GCM 帧 `[type][seq][len][ct][tag]`，nonce=方向前缀+序号，AAD=帧头，seq 严格递增防重放；每连接一个 RPC 的短连接）。
+7. **主密码与会话**：`auth.json` 仅存 16 字节盐、迭代次数 120,000、32 字节校验值、自动锁定分钟数；会话令牌 32 字节随机、内存记录最后活跃时间；连续 5 次失败递增锁定（30s 起、上限 300s）；启动令牌每次进程启动随机 64 hex、常量时间比较；`setup` 自动登录、`change_password` 使旧会话全部失效。
+8. **UI 守护层（`ProGuard`）**：非回环 `403`；`GET /` 需启动令牌（`?launch=` 或 `ld_launch` Cookie，成功时下发 `HttpOnly; SameSite=Strict` Cookie）；只读静态资源（GET 非 `/api/`）仅需启动 Cookie；解锁前仅 `/api/health`、`/api/auth/status`、`/api/auth/setup`、`/api/auth/login` 与 `/api/shutdown`（仅回环）；其余需 `ld_session` Cookie 或 `X-Landrop-Session` 头；简洁版明文入口 `ingest/delete/bye/manual` → `404`；`X-Landrop-Relay: 1` 上传 → `403`；`handle_route` 接管认证、`/api/pro/info`、配对与可信设备接口。
+9. **前端（`web/` 三文件，按 `health.edition` 分支）**：`IS_PRO` 下 `api()` 不发送 `X-Landrop-Token`、401 时调用 `handleLocked()`（断开 SSE、清空内存数据、显示锁屏）；新增锁屏（`#lock-screen`：未初始化 → 设置主密码，已初始化 → 解锁）、配对弹窗（`#pair-modal`：左栏生成 6 位码 + 倒计时 + 本机地址/指纹，右栏填对方地址与码）、设置内安全区（`#pro-settings-section`：修改主密码、闲置自动锁定、可信设备列表/移除）、聊天头部「锁定」按钮（`#lock-btn`）；简洁版无需改动即保持原来界面。`api()` 内 401 分支、`scheduleReconnect` 探测、`uploadOne`、`fileDownloadUrl/filePreviewUrl`、`connectSSE`、`applyHealth`、`copyLanUrl`、`updateHeader`、`renderConvList`、`exitApp/markExited` 均按 `IS_PRO` 走纯享版文案与凭据策略。
+10. **窗口 URL 脱敏**：`launch_app_window_url` 日志只记录 `http://127.0.0.1:<port>?…`，启动令牌不落盘、不进日志；桌面窗口仍用 Edge/Chrome `--app` + 独立 `ui-profile` + 低占用参数。
+
+#### 新增/修改文件
+
+- 新增：`src/bin/landrop_pro.rs`、`src/bin/landropw_pro.rs`、`src/private/{mod,crypto,identity,auth,secure,ui,runner}.rs`、`tests/private_tests.rs`；
+- 修改：`Cargo.toml`（0.3.0、feature、bin）、`src/lib.rs`、`src/config.rs`、`src/server.rs`（PeerPlane/Guard/AppState/helper 可见性）、`src/app.rs`（可见性、`launch_app_window_url`、plane 分支、剪贴板改用 `deliver_clipboard_to_peer`、日志脱敏）、`web/{index.html,app.js,styles.css}`、`tests/integration_tests.rs`（`AppState` 增加 `plane: None, guard: None`）、`README.md`、`DESIGN.md`。
+
+#### 验证结果（v0.3.0）
+
+- `cargo check --offline --features private --all-targets` 与 `cargo check --offline`：0 错误、0 警告。
+- `cargo test --offline`：简洁版 46 单元 + 27 集成全部通过（无回归）。
+- `cargo test --offline --features private`：60 单元（其中 `private::` 14 个）+ 27 集成 + 4 纯享版集成全部通过（见 README §8）。
+- `node --check web/app.js`：通过。
+- release 构建：`landrop.exe` 929,280 B（CUI=3）、`landropw.exe` 929,280 B（GUI=2）、`landrop-pro.exe` 1,152,000 B（CUI=3）、`landropw-pro.exe` 1,153,024 B（GUI=2）；`target/release` 与 `dist/` 的 md5 一致。
+- 实机验证（同机两实例：`landrop-pro.exe --name 验证A --port 19443`、`--name 验证B --port 19444`，各自独立数据/下载/缓存目录，窗口模式）：
+  - `netstat -ano`：`0.0.0.0:19443/19444 LISTENING`（加密端口）与 `127.0.0.1:<随机端口> LISTENING`（界面端口，两实例分别为 54570 / 51354）；
+  - 无启动令牌 `GET /` → `403`；错误令牌 → `403`；正确令牌 → `200` + `Set-Cookie: ld_launch=…; HttpOnly; SameSite=Strict; Path=/`；`/app.js` 带启动 Cookie → `200`；`/api/health` → `edition:"pro", secure:true, auth_required:true, discovery:false, lan_url:null`；仅启动 Cookie 调 `/api/peers`、`/api/pro/info`、`/api/pro/pair/start` → `401 {"ok":false,"error":"locked"}`；
+  - 首次设置主密码 → `{"ok":true}`；`/api/pro/info` 返回指纹 `712B 0021 1F78 5602`（A）/`4BCB 0A68 0195 6C75`（B）、`lan_port`、`lan_ips:["10.33.18.23"]`、`trusted:[]`、`auto_lock_minutes:15`；
+  - A `POST /api/pro/pair/start` → `{"ok":true,"code":"303902","expires_in":300,...}`；B `POST /api/pro/pair/connect {"address":"127.0.0.1:19443","code":"303902"}` → `{"ok":true,"peer":{…}}`；随后 A `/api/peers` 含 B、B `/api/peers` 含 A（`online:true`），A `/api/pro/info` 的 `trusted` 含 B 的指纹与 `static_pub`，`pairing` 回到 `{"active":false}`；
+  - B `POST /api/messages`（群聊）→ `queued_peers:1`，A `GET /api/messages` 收到同内容消息；B 私聊 `to_id=A` → `delivered:1`；B `DELETE /api/messages/{id}` → `recall_targets:1`，A 侧该消息被移除；
+  - B `POST /api/files/upload` 300,000 字节随机文件 → A 保存目录出现 `verify.bin`，两端 SHA-256 一致（`c590745c…`）；
+  - 局域网隔离：`curl --noproxy '*' http://10.33.18.23:<界面端口>/` → 连接被拒绝（exit 7）；`http://10.33.18.23:19443/`、`/api/health` 与 `http://127.0.0.1:19443/` → 连接被重置、0 字节（exit 56），无任何 HTML/JSON；
+  - 手动锁定 `POST /api/auth/logout` → `/api/peers` 返回 `401`，`/` 仍 `200`（启动 Cookie 有效、需重新登录）；
+  - `POST /api/shutdown`：B 日志「已通知 1/1 台可信设备本机离线 / 已关闭桌面窗口进程（1 个）/ 已停止」、A 同样优雅退出，无残留 `landrop-pro.exe` 进程；
+  - 落盘检查：`auth.json` 仅 `salt/iterations/verifier/auto_lock_minutes`；`identity.key` 为 DPAPI blob（头 `01 00 00 00 d0 8c 9d df …`）；`trusted.json` 仅公钥/指纹/地址；日志中启动令牌出现次数 0；数据目录检索主密码明文出现 0 次。
+
+#### 边界与后续可扩展
+
+- 纯享版不提供离线消息队列、断点续传、跨网段/中继、手机端与网页端（与简洁版一致）；主密码忘记只能删除 `auth.json` 重置；`identity.key` 绑定当前 Windows 用户（换机/换用户需重新配对）。
+- 自动锁定超时目前由 `AuthManager` 的会话最后活跃时间与 5–240 分钟配置控制（单测覆盖配置持久化与改密失效；超时路径由集成测试用 `logout` 等价验证 SSE 断开）。
+- 未做：多设备间可信设备列表同步、配对二维码、硬件密钥/生物识别解锁、按会话的端到端加密密钥轮换。

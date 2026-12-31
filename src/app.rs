@@ -49,7 +49,7 @@ static PANIC_IS_GUI: AtomicBool = AtomicBool::new(false);
 const LOG_MAX_BYTES: u64 = 512 * 1024;
 
 /// 初始化诊断日志（在数据目录下创建 `landrop.log`）。
-fn init_log(cfg: &AppConfig) {
+pub(crate) fn init_log(cfg: &AppConfig) {
     let _ = std::fs::create_dir_all(&cfg.data_dir);
     let path = cfg.data_dir.join("landrop.log");
     if let Ok(meta) = std::fs::metadata(&path) {
@@ -63,7 +63,7 @@ fn init_log(cfg: &AppConfig) {
 }
 
 /// 追加一行带时间戳（Unix 秒）的日志；写失败静默忽略。
-fn log_line(msg: &str) {
+pub(crate) fn log_line(msg: &str) {
     let path = match LOG_PATH.lock() {
         Ok(guard) => guard.clone(),
         Err(_) => return,
@@ -81,7 +81,7 @@ fn log_line(msg: &str) {
 }
 
 /// 安装 panic 钩子：记录到日志文件；GUI 版额外弹出消息框，避免静默消失让人以为「卡死」。
-fn install_panic_hook(gui: bool) {
+pub(crate) fn install_panic_hook(gui: bool) {
     PANIC_IS_GUI.store(gui, Ordering::SeqCst);
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
@@ -99,14 +99,14 @@ fn install_panic_hook(gui: bool) {
 }
 
 /// 容错写标准输出（无控制台的 GUI 子系统进程里写失败会被静默忽略）。
-fn emit(text: &str) {
+pub(crate) fn emit(text: &str) {
     let mut out = std::io::stdout();
     let _ = out.write_all(text.as_bytes());
     let _ = out.flush();
 }
 
 /// 容错写标准错误。
-fn emit_err(text: &str) {
+pub(crate) fn emit_err(text: &str) {
     let mut err = std::io::stderr();
     let _ = err.write_all(text.as_bytes());
     let _ = err.flush();
@@ -137,7 +137,7 @@ pub fn start_gui() {
 
 /// 启动失败时用系统消息框提示（仅 Windows；其它平台回退到 stderr）。
 #[cfg(windows)]
-fn show_error_box(title: &str, message: &str) {
+pub(crate) fn show_error_box(title: &str, message: &str) {
     use std::os::windows::ffi::OsStrExt;
     extern "system" {
         fn MessageBoxW(
@@ -167,7 +167,7 @@ fn show_error_box(title: &str, message: &str) {
 }
 
 #[cfg(not(windows))]
-fn show_error_box(title: &str, message: &str) {
+pub(crate) fn show_error_box(title: &str, message: &str) {
     emit_err(&format!("{title}: {message}\n"));
 }
 
@@ -281,6 +281,8 @@ fn run_with_tray(gui_default_tray: bool) -> Result<(), String> {
         clipboard,
         events: Arc::clone(&events),
         live,
+        plane: None,
+        guard: None,
     });
 
     // 3. 启动 UDP 发现（默认关闭：隐私模式不广播、不监听，仅手动添加设备；--discover 可显式启用）
@@ -393,7 +395,7 @@ fn run_with_tray(gui_default_tray: bool) -> Result<(), String> {
 
 /// 节点在线状态监控线程：每 `PEER_PROBE_INTERVAL` 并行探测所有已知节点，
 /// 在线状态变化时更新设备表并推送 SSE（`peer_update` + `peers`），让界面实时刷新。
-fn spawn_peer_monitor(state: Arc<AppState>, shutdown: Arc<AtomicBool>) -> thread::JoinHandle<()> {
+pub(crate) fn spawn_peer_monitor(state: Arc<AppState>, shutdown: Arc<AtomicBool>) -> thread::JoinHandle<()> {
     thread::Builder::new()
         .name("landrop-presence".to_string())
         .spawn(move || {
@@ -416,6 +418,10 @@ fn spawn_peer_monitor(state: Arc<AppState>, shutdown: Arc<AtomicBool>) -> thread
 }
 
 fn probe_all_peers(state: &Arc<AppState>) {
+    if let Some(plane) = &state.plane {
+        plane.probe_all();
+        return;
+    }
     let peers = state.discovery.list_peers();
     if peers.is_empty() {
         return;
@@ -472,7 +478,11 @@ fn probe_all_peers(state: &Arc<AppState>) {
 }
 
 /// 退出前逐个通知当前在线设备「我离线了」；短超时，避免对端已关机时拖慢退出。
-fn notify_peers_offline(state: &AppState) {
+pub(crate) fn notify_peers_offline(state: &AppState) {
+    if let Some(plane) = &state.plane {
+        plane.notify_all_offline();
+        return;
+    }
     let peers = state.discovery.online_peers();
     if peers.is_empty() {
         return;
@@ -507,7 +517,7 @@ fn record_app_window(pid: u32) {
 
 /// 关闭本进程启动的全部桌面聊天窗口（Edge/Chrome 应用模式）。
 /// 只按记录的 PID 及其子进程树结束，不影响用户其它浏览器窗口。
-fn close_app_windows() {
+pub(crate) fn close_app_windows() {
     let pids: Vec<u32> = {
         let mut guard = APP_WINDOW_PIDS.lock().unwrap_or_else(|e| e.into_inner());
         std::mem::take(&mut *guard)
@@ -538,7 +548,7 @@ fn close_app_windows() {
 }
 
 /// 剪贴板监听线程：本机复制 → 记录历史 + SSE 通知 → 推送到全部在线节点。
-fn spawn_clipboard_watcher(
+pub(crate) fn spawn_clipboard_watcher(
     state: Arc<AppState>,
     shutdown: Arc<AtomicBool>,
 ) -> thread::JoinHandle<()> {
@@ -577,31 +587,28 @@ fn spawn_clipboard_watcher(
                     .publish(SseEvent::new("clipboard", msg.to_json()));
 
                 // 推送给当前全部在线节点（异步，避免慢节点阻塞轮询）
-                let peers = state.discovery.online_peers();
+                let peers = match &state.plane {
+                    Some(plane) => plane.online_peers(),
+                    None => state.discovery.online_peers(),
+                };
                 if peers.is_empty() {
                     continue;
                 }
                 let from_id = state.config.device_id.clone();
                 let from_name = state.live.device_name();
-                let sender_port = state.config.http_port;
-                let token = if state.config.requires_auth() {
-                    Some(state.config.pin.clone())
-                } else {
-                    None
-                };
                 // 防御：哈希必须与内容一致（poll_local_change 已保证，此处仅作编译期约束提示）
                 let _ = &hash;
                 let _ = sha256_hex(text.as_bytes());
+                let state_for_push = Arc::clone(&state);
                 thread::spawn(move || {
                     for peer in peers {
-                        let _ = transfer::push_clipboard_to_peer(
+                        let _ = crate::server::deliver_clipboard_to_peer(
+                            &state_for_push,
                             &peer,
                             &text,
                             &from_id,
                             &from_name,
                             &hash,
-                            token.as_deref(),
-                            sender_port,
                             false, // 自动同步：对方未开启自动同步时会直接忽略
                         );
                     }
@@ -616,8 +623,14 @@ fn spawn_clipboard_watcher(
 ///
 /// 资源优化：关闭后台联网、组件更新、同步、扩展、后台驻留，并把 HTTP 磁盘缓存限制在 50 MB，
 /// 显著降低浏览器的内存、CPU 与磁盘占用（对纯本机页面无任何功能影响）。
-fn launch_app_window(port: u16, cache_dir: &Path) {
+pub(crate) fn launch_app_window(port: u16, cache_dir: &Path) {
     let url = format!("http://127.0.0.1:{port}/");
+    launch_app_window_url(&url, cache_dir);
+}
+
+/// 打开指定 URL 的桌面应用窗口（纯享版会附带一次性启动令牌参数）。
+pub(crate) fn launch_app_window_url(url: &str, cache_dir: &Path) {
+    let url = url.to_string();
 
     #[cfg(windows)]
     {
@@ -645,8 +658,13 @@ fn launch_app_window(port: u16, cache_dir: &Path) {
                 match cmd.spawn() {
                     Ok(child) => {
                         record_app_window(child.id());
+                        // 日志中对查询参数脱敏：纯享版窗口 URL 含一次性启动令牌，不应落盘
+                        let logged_url = match url.split_once('?') {
+                            Some((base, _)) => format!("{base}?…"),
+                            None => url.clone(),
+                        };
                         log_line(&format!(
-                            "已启动桌面窗口（{url}，浏览器：{}，PID {}）",
+                            "已启动桌面窗口（{logged_url}，浏览器：{}，PID {}）",
                             browser.display(),
                             child.id()
                         ));
@@ -811,7 +829,7 @@ fn banner_text(cfg: &AppConfig, discovery_enabled: bool, discovery_ok: bool, tra
 }
 
 /// Windows 控制台关闭/Ctrl+C 信号处理（纯 std + kernel32 FFI，无需额外依赖）。
-mod shutdown_signal {
+pub(crate) mod shutdown_signal {
     use std::sync::atomic::{AtomicBool, Ordering};
 
     static REQUESTED: AtomicBool = AtomicBool::new(false);

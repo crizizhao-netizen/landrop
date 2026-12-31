@@ -28,6 +28,19 @@ impl SecurityMode {
     }
 }
 
+/// 产品形态：简洁版（免登录局域网共享，浏览器可访问）与纯享版（仅桌面端、强制登录、设备配对、端到端加密）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Edition {
+    Simple,
+    Private,
+}
+
+impl Default for Edition {
+    fn default() -> Self {
+        Edition::Simple
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct AppConfig {
     pub device_id: String,
@@ -59,13 +72,36 @@ pub struct AppConfig {
 
 impl Default for AppConfig {
     fn default() -> Self {
+        Self::for_edition(Edition::Simple)
+    }
+}
+
+impl AppConfig {
+    /// 按版本生成内置默认值：
+    /// - 简洁版：data / downloads / 端口 18080；
+    /// - 纯享版：data-pro / downloads-pro / 加密端口 18443（与简洁版同机并行互不干扰）。
+    pub fn for_edition(edition: Edition) -> Self {
         let host = default_hostname();
+        let (data_dir, download_dir, port, discovery_port) = match edition {
+            Edition::Simple => (
+                PathBuf::from("data"),
+                PathBuf::from("downloads"),
+                18080u16,
+                18081u16,
+            ),
+            Edition::Private => (
+                PathBuf::from("data-pro"),
+                PathBuf::from("downloads-pro"),
+                18443u16,
+                18444u16,
+            ),
+        };
         Self {
             device_id: generate_id("node"),
             device_name: host,
             bind_addr: "0.0.0.0".to_string(),
-            http_port: 18080,
-            discovery_port: 18081,
+            http_port: port,
+            discovery_port,
             room_code: "default".to_string(),
             security_mode: SecurityMode::Open,
             pin: generate_pin(),
@@ -74,11 +110,11 @@ impl Default for AppConfig {
             max_clipboard_bytes: 1024 * 1024, // 1 MiB
             max_file_bytes: 2 * 1024 * 1024 * 1024, // 2 GiB
             max_messages: 200,
-            download_dir: PathBuf::from("downloads"),
-            // 若没有显式指定 --data-dir，默认是 data/cache；指定了 --data-dir 且未指定 --cache-dir 时
+            download_dir,
+            // 若没有显式指定 --data-dir，默认是 <data_dir>/cache；指定了 --data-dir 且未指定 --cache-dir 时
             // 会在参数解析结束后自动调整为 <data_dir>/cache
-            cache_dir: PathBuf::from("data").join("cache"),
-            data_dir: PathBuf::from("data"),
+            cache_dir: data_dir.join("cache"),
+            data_dir,
             open_window: true,
             tray: None,
         }
@@ -98,8 +134,16 @@ impl AppConfig {
     /// 从配置文件（可选）、已保存的运行设置与命令行参数加载配置。
     /// 优先级：内置默认 < `<data_dir>/settings.json`（界面「设置」保存的值） < `--config` < 命令行参数。
     pub fn load_from_args<I: IntoIterator<Item = String>>(args: I) -> Result<Option<Self>, String> {
+        Self::load_from_args_for(args, Edition::Simple)
+    }
+
+    /// 按指定版本加载配置（纯享版使用独立默认目录/端口，并禁用 UDP 广播与 PIN 模式）。
+    pub fn load_from_args_for<I: IntoIterator<Item = String>>(
+        args: I,
+        edition: Edition,
+    ) -> Result<Option<Self>, String> {
         let argv: Vec<String> = args.into_iter().collect();
-        let mut cfg = Self::default();
+        let mut cfg = Self::for_edition(edition);
         let mut config_path: Option<PathBuf> = None;
         let mut cli_data_dir: Option<PathBuf> = None;
         let mut cache_explicit = false;
@@ -239,6 +283,12 @@ impl AppConfig {
             i += 1;
         }
 
+        // 纯享版强制桌面专属安全模型：不广播、无 6 位 PIN 模式（使用主密码 + 设备配对）
+        if edition == Edition::Private {
+            cfg.discovery = false;
+            cfg.security_mode = SecurityMode::Open;
+            cfg.pin.clear();
+        }
         // 未显式指定缓存目录时跟随数据目录：<data_dir>/cache
         if !cache_explicit {
             cfg.cache_dir = cfg.data_dir.join("cache");
@@ -381,7 +431,17 @@ pub fn absolutize_path(p: &Path) -> PathBuf {
 }
 
 pub fn usage_text() -> &'static str {
-    "LanDrop - 局域网免登录剪贴板同步与文件快传工具\n\
+    SIMPLE_USAGE
+}
+
+pub fn usage_text_for(edition: Edition) -> &'static str {
+    match edition {
+        Edition::Simple => SIMPLE_USAGE,
+        Edition::Private => PRIVATE_USAGE,
+    }
+}
+
+const SIMPLE_USAGE: &str = "LanDrop - 局域网免登录剪贴板同步与文件快传工具\n\
 \n\
 用法:\n\
   landrop [选项]\n\
@@ -406,8 +466,27 @@ pub fn usage_text() -> &'static str {
   --download-dir <path>    接收文件保存目录（默认 downloads）\n\
   --cache-dir <path>       缓存目录（浏览器窗口配置、上传临时文件；默认 <data-dir>/cache）\n\
   --data-dir <path>        本地数据目录（默认 data）\n\
-  -h, --help               显示帮助信息\n"
-}
+  -h, --help               显示帮助信息\n";
+
+const PRIVATE_USAGE: &str = "LanDrop 纯享版 - 仅桌面端 · 主密码登录 · 设备配对 · 端到端加密快传\n\
+\n\
+用法:\n\
+  landrop-pro [选项]\n\
+\n\
+选项:\n\
+  --config <path>          指定 JSON 配置文件路径\n\
+  --name <name>            设置本机显示名称（默认主机名）\n\
+  --bind <addr>            加密传输监听地址（默认 0.0.0.0，仅监听加密协议，不提供网页）\n\
+  --port <port>            加密传输端口（默认 18443；仅可信桌面端可连接）\n\
+  --clipboard-sync         开启自动剪贴板同步（默认关闭）\n\
+  --no-clipboard-sync      关闭自动剪贴板同步（默认）\n\
+  --no-window              启动后不自动打开桌面聊天窗口\n\
+  --window                 启动后自动打开桌面聊天窗口（默认行为）\n\
+  --tray / --no-tray       是否显示系统托盘图标\n\
+  --download-dir <path>    接收文件保存目录（默认 downloads-pro）\n\
+  --cache-dir <path>       缓存目录（默认 <data-dir>/cache）\n\
+  --data-dir <path>        本地数据目录（默认 data-pro）\n\
+  -h, --help               显示帮助信息\n";
 
 #[cfg(test)]
 mod tests {

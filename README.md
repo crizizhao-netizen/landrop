@@ -1,9 +1,23 @@
-# LanDrop — 局域网免登录快传工具（隐私优先 · 可调保存/缓存目录 · 支持图片与消息撤回）
+# LanDrop — 局域网快传工具（v0.3.0：简洁版 + 纯享版 · 仅桌面端 · 主密码 · 设备配对 · 端到端加密）
+
+> **v0.3.0 起提供两个版本**（共享核心代码、各自独立可执行文件，数据目录与端口完全隔离，可同机同时运行）：
+>
+> | | 简洁版 `landrop.exe` / `landropw.exe` | 纯享版 `landrop-pro.exe` / `landropw-pro.exe` |
+> | :--- | :--- | :--- |
+> | 定位 | 局域网免登录快传，同网段浏览器直接可用 | 仅桌面端、隐私优先，**不提供任何网页服务** |
+> | 界面 | 桌面窗口 + 局域网/本机浏览器 `http://IP:18080` | 桌面窗口只连本机 `127.0.0.1` 随机端口（带一次性启动令牌），**局域网浏览器完全无法访问** |
+> | 登录 | 免登录（可选 `paired` PIN） | 首次打开设置**本机主密码**（PBKDF2 120,000 次），锁定/闲置自动锁定后必须重新解锁 |
+> | 设备信任 | 填 `IP:端口` 即可连接 | 必须用**一次性 6 位配对码**配对互信（ECDH P-256 + ECDSA 设备身份签名），未配对设备一律拒绝 |
+> | 传输 | 局域网 HTTP 明文（可选 PIN） | 仅可信设备之间 **AES-256-GCM 端到端加密**（默认端口 18443，不响应任何 HTTP 请求） |
+> | 数据目录 | `data/`、`downloads/` | `data-pro/`、`downloads-pro/`（与简洁版互不影响） |
+>
+> 下文 §1–§6 以**简洁版**为主；纯享版的启动、配对与安全操作见 §1.5、§2.1，参数见 §3.1，安全模型见 §4.1，加密协议见 §6.1。
+> 构建：`cargo build --release --offline`（简洁版）与 `cargo build --release --offline --features private --bin landrop-pro --bin landropw-pro`（纯享版，需在 Cargo feature `private` 下编译）；简洁版二进制不含纯享版任何代码。
 
 同局域网多台电脑互传文字、图片、文件（剪贴板仅在手动点击时推送），不用 U 盘、不用注册登录、不用装客户端。
-运行 `landrop.exe`（或**无黑窗版 `landropw.exe`**）会**自动打开一个 QQ 风格的桌面聊天窗口**（独立应用窗口、无地址栏），其它电脑用浏览器打开 `http://<这台电脑IP>:18080` 即可互传。
+运行 `landrop.exe`（或**无黑窗版 `landropw.exe`**）会**自动打开一个 QQ 风格的桌面聊天窗口**（独立应用窗口、无地址栏），其它电脑用浏览器打开 `http://<这台电脑IP>:18080` 即可互传（仅简洁版；纯享版不提供网页入口）。
 
-- **单文件、零依赖**：`landrop.exe` / `landropw.exe` 均约 870 KB，纯 Rust `std` + Win32 FFI 实现，无需安装运行时、无需联网。
+- **单文件、零依赖**：`landrop.exe` / `landropw.exe` 约 909 KB，`landrop-pro.exe` / `landropw-pro.exe` 约 1.1 MB（含 CNG/DPAPI 加密实现），纯 Rust `std` + Win32 FFI，无第三方 crate、无需安装运行时、无需联网。
 - **两种启动方式**：`landrop.exe` 带控制台窗口（看启动信息、PIN、Ctrl+C 停止）；`landropw.exe` 为无控制台版本，双击直接弹聊天窗口，不再有黑窗。
 - **像 QQ 一样聊天**：左侧会话列表（群聊 + 每台设备私聊），右侧气泡消息、**图片缩略图**、文件卡片、上传进度，支持拖拽文件/图片、**Ctrl+V 粘贴截图**、**消息撤回/删除/清空记录**、一键下载/删除、未读角标。
 - **四种传输方式**：发文字（最快）、**发图片（选择/拖拽/粘贴截图，点击缩略图看大图）**、拖拽传文件（流式 + SHA-256 校验）、手动推送剪贴板（默认关闭自动同步）。
@@ -44,7 +58,7 @@ landropw.exe     :: 无黑窗版本：双击即弹聊天窗口，托盘图标可
 
 ```text
 ============================================================
-  LanDrop v0.2.0 - 局域网免登录快传
+  LanDrop v0.3.0 - 局域网免登录快传
 ============================================================
   设备名称   : OFFICE-PC-01
   设备 ID    : node_1a2b3c...
@@ -116,6 +130,71 @@ landropw.exe --name "设计部-小张"
 - 可以发文字、收发文件、切换会话；
 - 左下角「推送」由主机把剪贴板内容发出来（默认不会自动同步）。
 
+> 以上仅适用于**简洁版**。纯享版不提供任何网页入口，局域网里的手机/其它电脑即使输入 `http://<IP>:18443` 也拿不到网页。
+
+### 1.5 纯享版快速开始（仅桌面端 · 主密码 · 配对 · 端到端加密）
+
+把 `landrop-pro.exe`（带控制台）或 `landropw-pro.exe`（无黑窗）拷到需要互传的电脑上运行：
+
+```bat
+landrop-pro.exe --name "设计部-小张"          :: 带控制台窗口，可看启动横幅与状态
+landropw-pro.exe --name "设计部-小张"         :: 无黑窗，双击即弹加密工作台窗口
+```
+
+首次启动：
+
+1. 控制台打印纯享版横幅（设备指纹、加密端口 18443、界面访问方式、主密码状态、可信设备数量），并自动打开**桌面窗口**；窗口 URL 携带的一次性启动令牌只对本次进程有效，打开后立即从地址栏移除；
+2. 窗口显示**锁屏**：首次使用请设置**主密码**（至少 8 位，建议字母+数字+符号；不存明文，仅保存 PBKDF2-HMAC-SHA256 120,000 次校验值，**忘记无法找回**，只能删除 `data-pro/auth.json` 重新设置）；
+3. 解锁后进入工作台：此时还没有任何可信设备。点会话列表右上角 **`+`** 打开「配对可信设备」弹窗；
+4. **在 A 机**点「生成配对码」→ 弹窗显示 6 位配对码（5 分钟内有效、仅可使用一次）与本机地址（如 `192.168.1.25:18443`）及设备指纹；
+5. **在 B 机**点「配对连接」，填 A 机的地址与这 6 位配对码 → 两台机器用配对码做一次相互身份认证（ECDH 临时密钥 + 设备静态公钥签名），成功后**双方自动互信并出现在彼此的会话列表**；
+6. 之后就能像简洁版一样发文字、发图片、拖文件、发剪贴板——但所有内容只在已配对设备之间经 **AES-256-GCM 端到端加密**传输；未配对设备即使知道 IP 和端口也会在握手阶段被直接拒绝；
+7. 核对身份：配对弹窗和「设置 → 安全」都会显示每台设备的**设备指纹**（16 位大写十六进制，如 `712B 0021 1F78 5602`），第一次配对时口头/当面对一下指纹即可确认没有中间人。
+
+安全与隐私要点（纯享版）：
+
+- **界面只监听 `127.0.0.1` 的随机端口**（每次启动随机），局域网里的其它电脑连接会被直接拒绝（实测 `curl` 连接失败）；只有桌面程序用一次性启动令牌打开的窗口才能加载界面；
+- **界面层访问控制**：除首页（需启动令牌）、`/api/health`、`/api/auth/*` 外的所有接口都要求 `HttpOnly` 主密码会话；简洁版的节点间明文入口（`/api/messages/ingest`、`/api/peers/manual`、`/api/peers/bye`、`/api/messages/delete`）在纯享版全部返回 `404`；
+- **局域网只有一个加密端口 18443/tcp**：只接受纯享版加密握手，HTTP 请求会被直接断开、不返回任何网页或 JSON；
+- **锁定**：点窗口右上角「锁定」立即回到锁屏；闲置超过 15 分钟（`设置 → 安全 → 闲置自动锁定` 可调 5–240 分钟）自动上锁，SSE 推送同步停止、前端清空内存里的聊天数据；
+- **主密码**：连续输错 5 次后递增锁定 30 秒 → 60 秒 → … 最长 300 秒；修改主密码后其它已解锁窗口立即失效；锁屏界面也提供「退出程序」；
+- **可信设备管理**：「设置 → 安全 → 端到端加密 · 可信设备」列出已配对设备（名称、指纹、地址、在线状态、配对时间），可随时「移除」，移除后对方无法再建立加密会话，需要重新配对方可通信；
+- 纯享版**默认关闭自动剪贴板同步**、**不广播 UDP、不使用 PIN**（`--discover`/`--mode`/`--pin`/`--room` 等简洁版参数对纯享版无效）。
+
+典型启动横幅：
+
+```text
+============================================================
+  LanDrop 纯享版 v0.3.0 - 仅桌面端 · 端到端加密
+============================================================
+  设备名称   : OFFICE-PC-01
+  设备 ID    : node_...
+  设备指纹   : 712B 0021 1F78 5602
+  加密端口   : 18443（仅接受纯享版桌面端加密协议，不提供网页服务）
+  界面访问   : 仅本机回环 + 一次性启动令牌（局域网浏览器无法访问）
+  主密码     : 未设置（首次打开窗口时创建，至少 8 位）
+  自动锁定   : 闲置 15 分钟
+  可信设备   : 已配对 0 台（填 IP 不能直连，需配对码互信）
+  保存目录   : downloads-pro
+  缓存目录   : data-pro\cache
+  数据目录   : data-pro
+------------------------------------------------------------
+  已自动打开纯享版桌面窗口（需输入主密码解锁）。
+  按 Ctrl+C、界面退出按钮或托盘菜单退出均可彻底退出并通知可信设备离线。
+============================================================
+```
+
+**常见问题速查**：
+
+| 现象 | 说明 |
+| :--- | :--- |
+| 浏览器打开 `http://127.0.0.1:<界面端口>/` 显示 `403 纯享版界面仅可通过桌面程序打开` | 设计如此：没有启动令牌 Cookie 的浏览器无法加载界面；请从托盘图标或重新启动程序打开窗口 |
+| 局域网其它电脑打开 `http://<本机IP>:18443` 没有网页 | 设计如此：18443 是加密协议端口，不提供网页服务；界面端口只监听 `127.0.0.1` |
+| 忘了主密码 | 无法找回。退出程序后删除 `data-pro\auth.json` 再启动，会重新进入「设置主密码」；设备身份（`identity.key`）与已配对的可信设备（`trusted.json`）不受影响 |
+| 配对提示失败 / 配对码过期 | 配对码 5 分钟有效且只能使用一次；重新在发起方点「生成配对码」；确认对方地址是 `IP:端口`（默认 18443）、防火墙放行 TCP 18443、双方都是 v0.3.0 纯享版 |
+| 对方一直显示离线 | 对方程序未运行，或防火墙拦截 TCP 18443，或对方已把你从可信设备里移除（需重新配对） |
+| 想取消某台设备的信任 | 任一方的「设置 → 安全 → 可信设备」点「移除」即可；双方都需要重新配对才能恢复通信 |
+
 ---
 
 ## 2. 桌面聊天窗口怎么用
@@ -152,9 +231,27 @@ landropw.exe --name "设计部-小张"
 - **占用与清理缓存**：「设置」里显示保存目录 / 缓存目录 / 数据目录（不含缓存）各自的文件数与大小，以及所在磁盘剩余/总空间；「清理缓存」只删除浏览器可再生的缓存目录（`Cache`、`Code Cache`、`GPUCache` 等）以及超过 1 小时的残留 `.part` 临时文件，返回释放的字节数并刷新占用。
 - **资源占用**：上传队列最多同时 2 个文件，其余排队自动继续；桌面窗口以 Edge/Chrome `--app` 启动时关闭后台网络、组件更新、同步、扩展等并限制磁盘缓存 50 MB；页面不可见时跳过 20 秒设备刷新和 30 秒会话重绘；服务端消息历史除条数上限（默认 200）外还有 8 MiB 总字节封顶，超出时先淘汰最旧消息（至少保留 1 条）。
 
+### 2.1 纯享版窗口与简洁版的界面差异
+
+纯享版复用同一套 QQ 风格工作台（同样支持文字、图片、拖拽文件、粘贴截图、撤回/删除/清空、图片查看、剪贴板手动推送、设置里的保存目录/缓存目录/占用统计/清理缓存），差异集中在安全相关部分：
+
+| 区域 | 纯享版行为 |
+| :--- | :--- |
+| 启动时 | 先显示**锁屏**：未设置过主密码 → 「设置主密码」；已设置 → 「解锁 LanDrop 纯享版」；连续输错会提示还需等待多少秒；锁屏右下角显示设备指纹与「退出程序」 |
+| 左上角 | 显示「本机配对地址 `IP:端口`」（点击复制，供对方配对时填写）与在线状态；不显示任何网页 URL |
+| `+` 按钮 | 打开**配对可信设备**弹窗：左栏生成一次性 6 位配对码（倒计时 5 分钟）并显示本机地址/指纹；右栏填对方地址与配对码发起配对 |
+| 会话列表 | 只包含已配对的可信设备（在线绿点/离线灰点）与「群聊」（发给全部在线可信设备）；空列表时提示先完成配对 |
+| 聊天头部 | 「发送文件 / 设置 / 清空记录」之外新增**「锁定」**按钮：立即注销当前会话并回到锁屏（`POST /api/auth/logout`） |
+| 聊天副标题 | 私聊显示 `在线 · IP:端口 · 端到端加密`；群聊显示在线可信设备数量 |
+| 设置弹窗 | 原有保存目录/缓存目录/占用统计/清理缓存之外，底部新增**安全**区：修改主密码（当前密码 + 新密码 ×2）、闲置自动锁定分钟数（5–240）、可信设备列表（指纹/地址/在线状态/配对时间/移除） |
+| 锁屏后 | SSE 实时推送自动停止（服务端检测到没有活跃会话即关闭连接），前端清空内存中的消息/文件/设备列表，解锁后重新全量加载 |
+| 没有的东西 | 没有 PIN 弹窗、没有手动添加 `IP:端口` 表单（`/api/peers/manual` 已禁用）、没有网页入口；纯享版也不会出现「浏览器打开本地址」的提示 |
+
 ---
 
 ## 3. 命令行参数
+
+> 下表为**简洁版** `landrop.exe` / `landropw.exe` 的参数；纯享版参数见 §3.1。
 
 | 参数 | 说明 | 默认值 |
 | :--- | :--- | :--- |
@@ -193,6 +290,36 @@ landrop.exe --name B --port 18092 --download-dir dl_b --cache-dir cache_b --data
 
 > 只有显式加 `--discover` 时才会绑定 UDP 发现端口；同一台机器上同时跑两个带 `--discover` 的实例时需用 `--discovery-port` 错开端口。
 
+### 3.1 纯享版命令行参数（`landrop-pro.exe` / `landropw-pro.exe`）
+
+| 参数 | 说明 | 默认值 |
+| :--- | :--- | :--- |
+| `--config <path>` | 指定 JSON 配置文件 | 无 |
+| `--name <name>` | 本机显示名称 | 计算机名 |
+| `--bind <addr>` | **加密传输**监听地址（只讲纯享版加密协议，不提供网页） | `0.0.0.0` |
+| `--port <port>` | **加密传输**端口（仅可信桌面端可连接） | `18443` |
+| `--clipboard-sync` / `--no-clipboard-sync` | 开启 / 关闭自动剪贴板同步（开启后本机复制会经加密通道发给在线可信设备） | **关闭** |
+| `--window` / `--no-window` | 启动后是否自动打开桌面窗口（窗口 URL 带一次性启动令牌） | 打开 |
+| `--tray` / `--no-tray` | 是否显示系统托盘图标（`landropw-pro.exe` 默认开启，`landrop-pro.exe` 默认关闭） | 按入口 |
+| `--download-dir <path>` | 接收文件保存目录 | `downloads-pro` |
+| `--cache-dir <path>` | 缓存目录（窗口 profile、上传临时文件） | `<data-dir>/cache` |
+| `--data-dir <path>` | 数据目录（`device_id`、`identity.key`、`auth.json`、`trusted.json`、`landrop.log`） | `data-pro` |
+| `-h`, `--help` | 显示帮助 | — |
+
+说明：
+
+- 纯享版**没有** `--discover` / `--discovery-port` / `--room` / `--mode` / `--pin`：不广播 UDP、不使用 PIN，这些参数即使传入也会被忽略（固定隐私模式）；
+- **本机界面端口**不需要也不能配置：每次启动自动绑定 `127.0.0.1` 上一个随机空闲端口，仅本机回环可访问，并在日志中记录「本机界面服务：http://127.0.0.1:<端口>/」；
+- 同一台机器联调两个纯享版实例（不同数据目录 / 加密端口 / 保存目录）示例：
+
+```bat
+landrop-pro.exe --name A --port 19443 --data-dir data-a --download-dir dl-a --no-tray
+landrop-pro.exe --name B --port 19444 --data-dir data-b --download-dir dl-b --no-tray
+:: 在 A 窗口点 + 生成配对码；在 B 窗口点 + 填 127.0.0.1:19443 与该配对码完成配对
+```
+
+> 纯享版窗口的 `data-pro/identity.key`（设备身份私钥，DPAPI 加密）、`auth.json`（主密码校验值）、`trusted.json`（可信设备公钥）都是关键安全文件：拷贝到新电脑时建议连同 `data-pro` 整个目录一起迁移（`identity.key` 由 Windows DPAPI 绑定当前用户，换用户/换机后需要重新配对）。
+
 ---
 
 ## 4. 安全模式
@@ -219,6 +346,24 @@ landrop.exe --name B --port 18092 --download-dir dl_b --cache-dir cache_b --data
 - 单文件默认上限 2 GB、单条文字/剪贴板默认 1 MB（`config.example.json` 可调）；
 - 下载响应带 `Content-Disposition: attachment` 与 `X-Content-Type-Options: nosniff`；前端所有动态内容均做 HTML 转义渲染，杜绝 XSS；
 - 非回环绑定也没有任何外网出站请求，纯局域网工作；页面不引用任何外部 CDN/字体/图标（图标全部内联 SVG）。
+
+### 4.1 纯享版安全模型（仅桌面端 · 主密码 · 设备配对 · 端到端加密）
+
+纯享版在简洁版基础上把「谁能打开界面」和「谁能和我通信」分别收紧到最小：
+
+| 层次 | 措施 |
+| :--- | :--- |
+| 网络暴露面 | 界面服务只监听 `127.0.0.1` **随机端口**（非回环连接直接拒绝）；对局域网只开一个加密端口（默认 `18443/tcp`），只接受纯享版握手，HTTP 明文请求立即断开 |
+| 界面打开 | 桌面窗口 URL 带**一次性启动令牌**（每次进程启动随机 64 位十六进制）；`GET /?launch=` 校验通过后下发 `HttpOnly; SameSite=Strict` 的 `ld_launch` Cookie 并立刻从地址栏移除；其余静态资源与全部 API 都要求该 Cookie，否则 `403 纯享版界面仅可通过桌面程序打开` |
+| 登录 | 首次设置**本机主密码**（8–128 位），PBKDF2-HMAC-SHA256 120,000 次 + 16 字节随机盐，`auth.json` 只存盐与校验值；登录成功下发内存态 `ld_session`（32 字节随机，`HttpOnly`）；连续失败 5 次后递增锁定 30s→60s→…→300s；修改主密码使所有旧会话失效 |
+| 自动锁定 | 闲置超过设定分钟数（默认 15，范围 5–240）会话失效：任意 API 返回 `401 locked`，SSE 下一轮检查到无活跃会话立即断开；前端清空内存中的消息/文件/设备数据并回到锁屏 |
+| 禁用明文入口 | 简洁版的节点间明文 HTTP 接口（`/api/messages/ingest`、`/api/messages/delete`、`/api/peers/bye`、`/api/peers/manual`）在纯享版返回 `404`；带 `X-Landrop-Relay: 1` 的 `/api/files/upload` 返回 `403`，不存在任何服务端明文转发 |
+| 设备身份 | 首次启动生成 ECDSA P-256 长期密钥，私钥以 `DPAPI`（`CryptProtectData`，附加熵 `landrop-pro-identity-v1`）加密存入 `identity.key`，绑定当前 Windows 用户；公钥 SHA-256 前 8 字节生成 16 位**设备指纹**供人工核对 |
+| 设备互信 | 只能通过**一次性 6 位配对码**（5 分钟有效、一次消费、错误尝试上限）完成配对：临时 ECDH P-256 + 配对码派生的 HMAC 双向确认后，双方把对方静态公钥写入 `trusted.json`；之后每次连接都要求对方用该固定公钥对握手内容签名，**未配对设备、被移除的设备、冒充者一律在握手阶段被拒绝** |
+| 端到端加密 | 会话密钥由临时 ECDH 共享密钥 + 握手摘要经 HKDF-SHA256 派生，双向独立密钥（`c2s`/`s2c`）；数据用 **AES-256-GCM** 加密，nonce 由方向前缀 + 严格递增序号组成（防重放/乱序），AAD 绑定帧头；文件按 64 KiB 加密块流式传输并在落盘前校验 SHA-256 |
+| 落盘数据 | `data-pro/` 只保存：设备 ID、DPAPI 加密的身份私钥、主密码盐与校验值、可信设备公钥列表、日志（启动令牌已脱敏，不记录聊天内容/文件内容/口令） |
+
+> 纯享版**不防**：本机已被完全控制（同用户权限的恶意程序可读 DPAPI、内存与接收文件）、对方设备本身被攻破、以及物理接触/屏幕偷看。它防的是：局域网内其它设备访问界面、未配对设备发消息/投文件、明文抓包、以及他人趁你离开电脑直接操作已解锁的窗口（自动锁定 + 手动锁定）。
 
 ---
 
@@ -294,38 +439,101 @@ landrop.exe --name B --port 18092 --download-dir dl_b --cache-dir cache_b --data
 - **精简设置与缓存**：`/api/settings` 系列接口只接受本机回环来源。`GET /api/settings` 返回保存/缓存/数据目录、`settings_file`、`log_file` 与占用统计（`usage`：各目录字节数与文件数、磁盘剩余/总量，`data_bytes` 会扣除嵌套其中的缓存目录）；`POST /api/settings` 只接受 `download_dir` / `cache_dir`，校验后先写 `<data_dir>/settings.json.tmp` 再原子重命名为 `settings.json`，随后热更新 `Storage` 目录（`RwLock<PathBuf>`）并推送 `config_change`，已打开的设置弹窗自动重新加载；`POST /api/settings/clear-cache` 调用 `cleanup_cache` 清理浏览器缓存子目录与超过 1 小时的 `.part`；`POST /api/settings/open-folder` 用资源管理器打开对应目录。启动时 `startup_cleanup` 把旧的 `<data_dir>/ui-profile` 迁移到缓存目录并清理过期 `.part`，设备名通过 `LiveSettings` 热更新。
 - **消息历史上限**：条数上限默认 200 之外，内容总字节封顶 8 MiB，超出时从最旧消息开始淘汰（至少保留 1 条），并同步回退 `latest_clipboard`。
 
+### 6.1 纯享版加密与配对协议（`src/private/secure.rs`）
+
+纯享版局域网端口（默认 18443/tcp）只讲一种协议：长度前缀握手 JSON + 加密帧；**不响应任何 HTTP 请求**（实测 `curl http://<IP>:18443/` 被直接 reset、0 字节响应）。密码学原语全部由 Windows CNG（`bcrypt.dll`：ECDH P-256 / ECDSA P-256 / AES-256-GCM / 随机数）与 DPAPI（`crypt32.dll`）提供，HMAC / HKDF / PBKDF2 / SHA-256 为纯 Rust 实现（零第三方依赖，单元测试含 RFC 4231 / 5869 / 6070 向量）。
+
+```text
+握手消息 = [u32 大端长度][UTF-8 JSON]（单条 ≤ 16 KiB）
+加密帧   = [type u8][seq u64 BE][ct_len u32 BE][ciphertext][GCM tag 16]
+           nonce = 方向前缀(4) || seq(8 BE)，AAD = 13 字节帧头，seq 从 0 严格递增
+           type: 1=JSON RPC  2=文件块(64 KiB)  3=FINISHED   （单帧密文 ≤ 4 MiB）
+```
+
+**① 配对（PAIR）**：`pair_req{t:"pair_req", proto, device_id, name, listen_port, static_pub, eph_pub, nonce}` → 服务端先校验自己是否有活动配对码且未超尝试上限，生成临时 ECDH 密钥，回 `pair_resp{...auth}`；双方计算
+
+```text
+pair_key = HKDF-SHA256(ECDH(a_eph, b_eph), salt = a_nonce || b_nonce,
+                       info = "landrop-pro-pair-key-v1|" + 6位配对码, len = 32)
+auth_b   = HMAC-SHA256(pair_key, "landrop-pro-pair-v1|a_static|b_static|a_eph|b_eph|a_nonce|b_nonce|server")
+auth_a   = HMAC-SHA256(pair_key, "…|client")
+```
+
+客户端校验 `auth_b` 后回 `pair_confirm{auth_a}`；服务端校验通过才 `consume()` 配对码，把对方 `device_id / name / static_pub / ip / port / fingerprint` 写入 `trusted.json`，回 `pair_ok`。任何一步失败都会记录尝试（错误 5 次或收到 10 次请求即作废配对码）。
+
+**② 会话握手（HELLO）**：`hello{t:"hello", proto, device_id, name, listen_port, eph_pub, nonce, sig}`，其中 `sig` 是用本机静态 ECDSA 私钥对 `"landrop-pro-hello-v1|role|device_id|listen_port|hex(eph_pub)|hex(nonce)"` 的签名。服务端先在 `trusted.json` 里查到该 `device_id` 的固定公钥并验签——**未登记设备直接 `{"t":"error","error":"untrusted device"}`，签名不符 `authentication failed`**；通过后回自己的 `hello`（同样带签名），双方互验后导出会话密钥：
+
+```text
+transcript = SHA-256("landrop-pro-session-v1|client_id|server_id|c_eph|s_eph|c_nonce|s_nonce")
+KM         = HKDF-SHA256(ECDH(c_eph, s_eph), salt = transcript,
+                         info = "landrop-pro-session-keys-v1", len = 64)
+c2s_key = KM[0..32]   s2c_key = KM[32..64]
+nonce 前缀 = SHA-256("c2s|" 或 "s2c|" + hex(transcript))[0..4]
+```
+
+密钥派生完成后双方各发一个 `TYPE_FINISHED` 帧（内容 `finished`）确认，握手完成。
+
+**③ RPC（每个连接只处理一个请求，短连接）**：
+
+| op | 请求 | 服务端行为 |
+| :--- | :--- | :--- |
+| `ping` | `{op:"ping"}` | 返回 `device_id / device_name / listen_port`（在线探测用，1.2 秒超时并 0.3 秒间隔轮询） |
+| `message` | `{op:"message", manual, message:{id, from_id, from_name, to_id, content, kind, sha256, ts}}` | 校验内容非空、大小 ≤ `max_clipboard_bytes`、`sha256` 一致、按 `id` 去重；写入消息历史并推 SSE（剪贴板消息受自动同步开关约束：未开启且非手动 → `ignored`） |
+| `recall` | `{op:"recall", id}` | 删除对应消息并推 `message_deleted` |
+| `file` | `{op:"file", name, from_id, from_name, sha256, size, private_to}` + 若干 `TYPE_FILE_CHUNK` 帧 | 校验大小 ≤ `max_file_bytes`；`FrameReader` 边解密边交给 `Storage::save_stream` 写 `.part` 并同步 SHA-256，校验通过后原子落盘、推 `file_ready`；`private_to` 非空时 `to_id` 记为接收方自身 ID（私聊文件隔离） |
+| `bye` | `{op:"bye"}` | 把对端标为离线并推 `peer_update` |
+| 其它 | — | `{ok:false, error:"unknown op: …"}` |
+
+**④ 本机界面与守护层（`src/private/ui.rs`）**：界面服务绑定 `127.0.0.1:0`（随机端口），`ProGuard::authorize` 在 `server.rs` 路由之前执行：非回环 → `403`；`GET /` 需启动令牌（`?launch=` 或 `ld_launch` Cookie）否则 `403`；静态资源与全部 API 需 `ld_launch` Cookie；解锁前仅放行 `/api/health`、`/api/auth/status`、`/api/auth/setup`、`/api/auth/login` 与 `/api/shutdown`（仅回环）；其余需有效 `ld_session`（Cookie 或 `X-Landrop-Session` 头）否则 `401 {"ok":false,"error":"locked"}`。`ProGuard::handle_route` 接管 `/api/auth/*`、`/api/pro/info`、`/api/pro/pair/*`、`DELETE /api/pro/trusted/{id}`，其余请求交回 `server.rs` 原路由（`/api/messages`、`/api/files`、`/api/events`、`/api/settings*` 等直接可用）。`server.rs` 通过 `Guard` / `PeerPlane` 两个 trait（依赖倒置）与纯享版解耦：纯享版把「已配对/在线设备列表、消息/剪贴板/文件/撤回投递、在线探测、离线通知」全部改为走加密通道，简洁版则保持原有 HTTP 实现不变。
+
+**⑤ 自动锁定与 SSE**：`handle_sse` 每轮循环检查 `guard.any_session_active()`，会话全部失效后立即退出循环关闭连接；前端在 `api()` 收到 `401 locked` 或 SSE 重连探测收到 `401` 时调用 `handleLocked()`：断开 SSE、清空内存数据、显示锁屏。
+
 ### 目录结构
 
 ```text
 landrop/
-├── Cargo.toml                 # 零外部依赖，release 开 LTO + strip
+├── Cargo.toml                 # 零外部依赖，release 开 LTO + strip；feature `private` = 纯享版
 ├── config.example.json        # 配置模板
 ├── DESIGN.md                  # 完整设计方案（架构 / 协议 / 分工 / 实施状态）
 ├── README.md
 ├── src/
-│   ├── main.rs                # 控制台入口 landrop.exe（薄包装）
-│   ├── bin/landropw.rs        # 无黑窗入口 landropw.exe（Windows GUI 子系统）
+│   ├── main.rs                # 简洁版控制台入口 landrop.exe（薄包装）
+│   ├── bin/landropw.rs        # 简洁版无黑窗入口 landropw.exe（Windows GUI 子系统）
+│   ├── bin/landrop_pro.rs     # 纯享版控制台入口 landrop-pro.exe（需 --features private）
+│   ├── bin/landropw_pro.rs    # 纯享版无黑窗入口 landropw-pro.exe（需 --features private）
 │   ├── app.rs                 # 应用装配：参数解析、线程装配、剪贴板推送循环、托盘接入、诊断日志、桌面窗口启动、消息框、优雅退出
 │   ├── tray.rs                # 系统托盘图标（Win32 FFI：菜单、图标绘制、TaskbarCreated 重建、单实例窗口唤醒）
 │   ├── runtime.rs             # 进程级退出标志（供 /api/shutdown 置位）
-│   ├── lib.rs                 # 库入口（供两个二进制与集成测试复用）
-│   ├── config.rs              # 配置加载与 CLI 解析（默认 < settings.json < --config < 命令行）
+│   ├── lib.rs                 # 库入口（供四个二进制与集成测试复用）
+│   ├── config.rs              # 配置加载与 CLI 解析（Edition 版本分层：Simple / Private）
 │   ├── settings.rs            # 精简设置与缓存：设备名热更新、目录占用/磁盘空间、settings.json 原子写入、过期 .part 与浏览器缓存清理、旧 profile 迁移
 │   ├── protocol.rs            # 数据结构、零依赖 JSON、SHA-256、ID、本机 IP 探测
 │   ├── discovery.rs           # UDP 广播发现 / 心跳 / 离线淘汰 / 手动节点
 │   ├── clipboard.rs           # Win32 剪贴板 + 三重防回环 + MockClipboard
 │   ├── storage.rs             # 消息环形缓冲（条数 + 8 MiB 字节双上限）、按会话删除/清空消息、文件索引（含 to_id 定向标记）、文件名清洗、缓存 tmp 落盘后移入保存目录
-│   ├── transfer.rs            # 节点间 HTTP 客户端（文字 / 撤回 / 剪贴板 / 流式文件 / 健康与存活探测 / 离线通知）
-│   ├── server.rs              # HTTP/1.1 + SSE 服务端、路由、鉴权、上传下载
-│   └── web.rs                 # 内嵌静态资源（include_str!）
-├── web/                       # QQ 风格聊天工作台（内嵌进 exe，无外网依赖）
-│   ├── index.html             # 双栏结构：会话列表 + 聊天区 + 精简设置弹窗 + PIN 弹窗 + 拖拽遮罩
-│   ├── styles.css             # 全部视觉样式（CSS 变量、圆角卡片、气泡、响应式）
-│   └── app.js                 # 会话/消息/文件/上传队列（最多并发 2）/SSE/鉴权/设置弹窗等前端逻辑（原生 JS，IIFE）
-├── tests/integration_tests.rs # 双节点回环集成测试（27 个用例）
+│   ├── transfer.rs            # 简洁版节点间 HTTP 客户端（文字 / 撤回 / 剪贴板 / 流式文件 / 健康与存活探测 / 离线通知）
+│   ├── server.rs              # HTTP/1.1 + SSE 服务端、路由、鉴权、上传下载；PeerPlane / Guard 扩展点（纯享版在此注入）
+│   ├── web.rs                 # 内嵌静态资源（include_str!）
+│   └── private/               # 纯享版（仅 feature `private` 编译，简洁版二进制不含）
+│       ├── mod.rs             # ProContext 运行时上下文 + PeerPlane 实现（加密通道投递）+ 装配 state
+│       ├── crypto.rs          # Windows CNG FFI（ECDH/ECDSA/AES-256-GCM/随机数）+ DPAPI + HMAC/HKDF/PBKDF2/SHA-256
+│       ├── identity.rs        # 设备身份密钥（DPAPI）、指纹、配对码管理器（5 分钟/一次性/尝试上限）、可信设备存储
+│       ├── auth.rs            # 本机主密码（PBKDF2 120,000）、失败锁定、内存会话、启动令牌、自动锁定
+│       ├── secure.rs          # 配对、双向认证握手、会话密钥派生、AES-256-GCM 加密帧、RPC、在线探测、离线通知
+│       ├── ui.rs              # ProGuard 守护层（回环 + 启动令牌 + 会话）与纯享版专属接口（认证/配对/可信设备/信息）
+│       └── runner.rs          # 纯享版装配与启动：加密监听 + 127.0.0.1 随机端口 UI + 托盘 + 窗口 + 优雅退出
+├── web/                       # QQ 风格聊天工作台（内嵌进 exe，无外网依赖；简洁版与纯享版共用，按 edition 分支）
+│   ├── index.html             # 双栏结构：会话列表 + 聊天区 + 精简设置弹窗 + PIN 弹窗 + 纯享版锁屏 / 配对弹窗 / 安全设置区
+│   ├── styles.css             # 全部视觉样式（CSS 变量、圆角卡片、气泡、响应式、锁屏/配对/可信设备样式）
+│   └── app.js                 # 会话/消息/文件/上传队列（最多并发 2）/SSE/鉴权/设置弹窗/纯享版锁屏·配对·安全设置（原生 JS，IIFE）
+├── tests/
+│   ├── integration_tests.rs   # 简洁版双节点回环集成测试（27 个用例）
+│   └── private_tests.rs       # 纯享版集成测试（4 个用例，仅 --features private 编译）
 └── dist/
-    ├── landrop.exe            # 发布产物：带控制台窗口
-    └── landropw.exe           # 发布产物：无黑窗（GUI 子系统）
+    ├── landrop.exe            # 简洁版：带控制台窗口
+    ├── landropw.exe           # 简洁版：无黑窗（GUI 子系统）
+    ├── landrop-pro.exe        # 纯享版：带控制台窗口
+    └── landropw-pro.exe       # 纯享版：无黑窗（GUI 子系统）
 ```
 
 ---
@@ -363,6 +571,30 @@ landrop/
 `paired` 模式下通过 `X-Landrop-Token` 请求头、`landrop_token` Cookie 或 `?token=` 查询参数携带 PIN。
 > 前端只订阅 `message`（不再单独订阅 `clipboard`），因为两者携带同一条消息体，重复订阅会导致剪贴板消息渲染两次。
 
+### 7.1 纯享版专属接口与访问控制
+
+纯享版本机界面（`127.0.0.1` 随机端口）在 `server.rs` 原有路由之前加了守护层，并在其上提供以下专属接口（完整表仅列纯享版新增部分；`/api/peers`、`/api/messages`、`/api/files*`、`/api/events`、`/api/clipboard/*`、`/api/settings*`、`/api/shutdown` 与简洁版路径一致，但设备列表与投递全部改走加密通道）：
+
+| 方法 | 路径 | 认证要求 | 说明 |
+| :--- | :--- | :--- | :--- |
+| `GET` | `/` | 启动令牌（`?launch=` 或 `ld_launch` Cookie） | 返回纯享版界面；带正确 `?launch=` 时同时下发 `Set-Cookie: ld_launch=<token>; HttpOnly; SameSite=Strict; Path=/`；无令牌 `403 纯享版界面仅可通过桌面程序打开` |
+| `GET` | `/styles.css` `/app.js` | `ld_launch` Cookie | 界面静态资源（解锁前即可加载） |
+| `GET` | `/api/health` | `ld_launch` Cookie | `{ok, proto, version, edition:"pro", secure:true, device_id, device_name, http_port:<加密端口>, discovery_port:0, auth_required:true, auto_clipboard_sync, discovery:false, lan_url:null, lan_urls:[]}` |
+| `GET` | `/api/auth/status` | `ld_launch` Cookie | `{ok, edition:"pro", initialized, authenticated, auto_lock_minutes, device_name}` |
+| `POST` | `/api/auth/setup` | `ld_launch` Cookie | 首次设置主密码 `{password}`（已初始化返回 `409`）；成功下发 `ld_session` Cookie |
+| `POST` | `/api/auth/login` | `ld_launch` Cookie | `{password}`；错误 `401`，锁定中 `429`（提示还需等待秒数）；成功下发新的 `ld_session` Cookie |
+| `POST` | `/api/auth/logout` | 启动 Cookie + 会话 | 注销当前会话并清除 `ld_session` Cookie（`Max-Age=0`） |
+| `POST` | `/api/auth/change-password` | 启动 Cookie + 会话 | `{current, new_password}`；成功换发新会话 Cookie，其它旧会话全部失效 |
+| `POST` | `/api/auth/auto-lock` | 启动 Cookie + 会话 | `{minutes}`（5–240 整数）→ `{ok, auto_lock_minutes}` |
+| `GET` | `/api/pro/info` | 启动 Cookie + 会话 | `{ok, edition, device_id, device_name, fingerprint, lan_port, lan_ips, pairing:{active, code?, expires_in?}, trusted:[…], auto_lock_minutes}` |
+| `POST` | `/api/pro/pair/start` | 启动 Cookie + 会话 | 生成一次性 6 位配对码 → `{ok, code, expires_in, lan_port, lan_ips}`（5 分钟有效） |
+| `POST` | `/api/pro/pair/cancel` | 启动 Cookie + 会话 | 取消当前配对码 → `{ok:true}` |
+| `POST` | `/api/pro/pair/connect` | 启动 Cookie + 会话 | `{address:"IP:端口" 或 "IP", port?, code}` → 与对方加密握手并配对 → `{ok:true, peer:{…}}`；码错误/过期/不可达返回 `400` 及原因 |
+| `DELETE` | `/api/pro/trusted/{device_id}` | 启动 Cookie + 会话 + 回环 | 移除可信设备 → `{ok, removed}` 并推送最新 `peers` |
+| `POST` | `/api/shutdown` | 启动 Cookie（无需解锁） | 锁屏状态下也可从桌面窗口退出程序；仍只接受回环地址 |
+
+纯享版**禁用**（返回 `404`）：`POST /api/messages/ingest`、`POST /api/messages/delete`、`POST /api/peers/bye`、`POST /api/peers/manual`；`POST /api/files/upload` 携带 `X-Landrop-Relay: 1` 返回 `403`。未解锁时调用其它接口一律 `401 {"ok":false,"error":"locked"}`。
+
 ---
 
 ## 8. 构建与测试
@@ -371,11 +603,24 @@ landrop/
 
 ```bat
 cd landrop
-cargo test                          :: 46 单元测试 + 27 集成测试
-cargo build --release               :: 产物 target/release/landrop.exe 与 landropw.exe（各约 870 KB）
+cargo test --offline                                            :: 简洁版：46 单元测试 + 27 集成测试
+cargo build --release --offline                                 :: 简洁版：landrop.exe / landropw.exe（约 909 KB）
+
+cargo test --offline --features private                         :: 纯享版：60 单元（含 14 个 private 单测）+ 27 集成 + 4 纯享版集成
+cargo build --release --offline --features private ^
+  --bin landrop-pro --bin landropw-pro                          :: 纯享版：landrop-pro.exe / landropw-pro.exe（约 1.1 MB）
 ```
 
 集成测试在单进程内启动两个真实 HTTP 节点，覆盖：文字广播与 SSE、投递幂等去重、剪贴板推送与防回环、剪贴板开关、**隐私默认值（关闭广播与自动剪贴板）**、**未开自动同步时忽略对方自动剪贴板**、**单向手动添加仍送达且接收端自动登记发送方**、**不可达节点拒绝登记**、流式文件校验/清洗/超限/同名编号、路径穿越、文件中继、**私聊文件隔离（X-Private-To 标记、两端 to_id、群/私聊互不串）**、**图片内联预览（inline + CSP，非图片 415）**、**消息删除/撤回同步到对端、对方删除仅本机**、**按会话清空消息**、**在线状态（bye 立即离线、入站消息恢复在线、存活探测）**、下载与删除、paired 鉴权（Header/Cookie/Query）、手动节点探测与私聊往返、内嵌前端契约（事件名 + 关键 DOM id + 设置接口 + 上传并发上限 + 退出接口）、**精简设置（查询 / 修改目录热生效并持久化 / 非法目录拒绝且无副作用 / 清理缓存只删浏览器缓存与过期 `.part` / 打开目录拒绝未知目标）**、SSE 实时流、本机退出接口、非法请求处理；单元测试另覆盖单实例健康探测、剪贴板历史上限、消息删除与按会话清空、节点在线状态切换、托盘图标像素与窗口标题、启动失败提示层契约、隐私模式启动横幅、目录占用递归统计、`settings.json` 读写往返、过期 `.part` 与缓存清理范围、配置优先级（`settings.json` < `--config` < 命令行）、`--cache-dir` 默认跟随 `--data-dir`、运行时切换目录/上限立即生效、消息历史总字节封顶等。
+
+**纯享版测试（`cargo test --offline --features private`）**：
+
+- 单元测试 14 个（`src/private/`）：HMAC-SHA256（RFC 4231）、HKDF-SHA256（RFC 5869）、PBKDF2-HMAC-SHA256（RFC 6070 风格向量）、十六进制与常量时间比较、CNG 随机数/ECDH 共享一致/ECDSA 验签与篡改失败/AES-256-GCM 往返与篡改失败、DPAPI 往返、设备身份持久化与签名验证、可信设备存储往返与在线状态、配对码过期/尝试上限/错误次数、主密码设置/登录/登出/改密/失败递增锁定/自动锁定持久化、启动令牌绑定进程、纯享版启动横幅内容；
+- 集成测试 4 个（`tests/private_tests.rs`，真实拉起纯享版节点：`127.0.0.1` 随机端口 UI + 加密监听端口）：
+  1. `private_edition_defaults_are_isolated_from_simple_edition`：两个版本的默认端口/数据目录/下载目录/设备 ID 完全隔离；
+  2. `pro_ui_only_opens_from_desktop_launch_token_and_requires_password`：无令牌/错令牌 403 → 正确令牌 200 + `HttpOnly; SameSite=Strict` 启动 Cookie → 静态资源 200 → `health` 为 `edition:"pro"`、`secure:true`、`lan_url:null` → 未初始化时其它接口 401 `locked` → 首次设置主密码下发会话 → 已认证可访问 `/api/peers`、`/api/pro/info` → 重复 setup 409 → 简洁版明文入口全部 404、`X-Landrop-Relay` 上传 403 → 配对码生成/取消 → 登出后 401 → 错密码 401 / 正确密码 200 重新下发会话；
+  3. `pro_pairing_and_end_to_end_encrypted_transfer`：无配对码/错配对码拒绝 → 正确配对码配对（双向记录静态公钥/指纹/端口，配对码一次性消费不可复用）→ 加密端口对 HTTP 明文不返回网页 → 加密消息 B→A（内容/SHA-256/去重）→ `ping` 与并行在线探测 → 加密文件 B→A（200 KiB 跨多个 64 KiB 加密块，落盘 SHA-256 一致；定向私聊文件 `to_id` 正确；篡改内容被拒绝不落盘）→ 撤回同步删除 → 未知 op 报错 → 移除信任后对方握手被拒绝；
+  4. `pro_sse_requires_session_and_closes_when_locked`：仅启动 Cookie 时 SSE 401；带会话建立 `text/event-stream` 并收到事件；会话失效（等同锁定）后 SSE 自动断开。
 
 ---
 
@@ -388,6 +633,9 @@ cargo build --release               :: 产物 target/release/landrop.exe 与 lan
 netsh advfirewall firewall add rule name="LanDrop TCP" dir=in action=allow protocol=TCP localport=18080
 :: 可选：只有显式加 --discover 才需要
 netsh advfirewall firewall add rule name="LanDrop UDP" dir=in action=allow protocol=UDP localport=18081
+
+:: 纯享版：只需放行加密端口（默认 18443）；界面端口只监听 127.0.0.1，不需要也不能在防火墙上放行
+netsh advfirewall firewall add rule name="LanDrop Pro TCP" dir=in action=allow protocol=TCP localport=18443
 ```
 
 | 现象 | 排查 |
@@ -412,6 +660,13 @@ netsh advfirewall firewall add rule name="LanDrop UDP" dir=in action=allow proto
 | 想改接收文件的保存位置 / 清理缓存 | 在本机窗口点「设置」修改保存目录或缓存目录并保存（立即生效、重启沿用），或在「设置」里查看占用后点「清理缓存」；也可用 `--download-dir` / `--cache-dir` 指定。设置按钮与设置接口仅本机可用 |
 | 缓存目录占用太大 / 可以删吗 | 缓存目录只放浏览器窗口配置与上传临时文件，点「设置 → 清理缓存」即可安全释放（只删浏览器可再生的缓存目录与超过 1 小时的 `.part`，不会影响接收文件、设备 ID、日志与设置）；不要手工删除 `ui-profile/Default`，也不要把缓存目录设为数据目录的上级（服务端会拒绝） |
 | 想调整窗口为独立浏览器 profile | 窗口数据在 `<cache_dir>/ui-profile`（默认 `data/cache/ui-profile`），删除它可重置窗口尺寸与页面本地记录（含记住的 PIN 和文件目标记录）；旧版的 `data/ui-profile` 会在启动时自动迁移过来 |
+| 纯享版：浏览器打开界面地址提示 `403 纯享版界面仅可通过桌面程序打开` | 设计如此：纯享版界面只允许桌面程序用一次性启动令牌打开的窗口访问；请从托盘图标或重新启动程序打开窗口（启动令牌不落日志，无法手工拼 URL） |
+| 纯享版：其它电脑浏览器打开 `http://<本机IP>:18443` 没有网页 / 连接被重置 | 设计如此：18443 是端到端加密协议端口，只接受已配对设备的加密握手，不响应 HTTP；界面端口只监听 `127.0.0.1`，局域网无法访问 |
+| 纯享版：配对失败 / 配对码无效 | 配对码 5 分钟有效且仅可使用一次，需在发起方重新「生成配对码」；对方地址填 `IP:端口`（默认 18443）；双方都要是 v0.3.0 纯享版且放行 TCP 18443 |
+| 纯享版：配对成功但对方显示离线 / 消息提示未送达 | 对方程序未启动、被防火墙拦截、IP 变化或对方在「设置 → 安全」里移除了你的可信设备；重新配对即可 |
+| 纯享版：忘记主密码 | 无法找回。退出程序后删除 `data-pro\auth.json` 再启动，会重新进入「设置主密码」；`identity.key` 与 `trusted.json` 不受影响（已配对设备仍可信） |
+| 纯享版：换电脑 / 重装系统后对方不认我了 | `identity.key` 由 Windows DPAPI 绑定当前用户，换机或换用户后身份会重新生成，需要和对方重新配对 |
+| 纯享版：能否和简洁版同时装在一台电脑 | 可以：可执行文件、默认端口（18080 vs 18443）、数据目录（`data` vs `data-pro`）、保存目录（`downloads` vs `downloads-pro`）全部隔离，互不影响 |
 
 **已知边界**：
 
@@ -421,7 +676,8 @@ netsh advfirewall firewall add rule name="LanDrop UDP" dir=in action=allow proto
 - 消息与文件索引保存在内存中（重启后历史清空，已落盘的接收文件仍保留在接收目录）；历史除条数上限外还有 8 MiB 总字节封顶；
 - 界面设置只暴露保存目录、缓存目录与缓存清理（设备名、上传上限、历史上限等仍用配置文件/命令行调整）；设置接口只允许本机回环地址，其它设备无法远程修改；
 - `landropw.exe` 默认最小化到**系统托盘**（单实例 + 托盘图标 + 右键退出）；开机自启仍可用「启动」文件夹快捷方式实现；
-- 诊断日志只保留最近约 512 KB（`<data_dir>/landrop.log`），不记录聊天内容与文件内容。
+- 诊断日志只保留最近约 512 KB（`<data_dir>/landrop.log`），不记录聊天内容与文件内容；纯享版日志同样不记录启动令牌、主密码与会话令牌；
+- 纯享版：消息与文件只在已配对设备之间经加密通道传输，**不做离线消息队列**（对方离线时消息只留在本机，不会在对方上线后补发，与简洁版一致）；文件仍为单文件流式、不做断点续传；跨 NAT / 跨网段（非同一局域网）无法直连；主密码只保护本机界面解锁与会话，忘记无法找回；不提供手机端或网页端。
 
 ---
 

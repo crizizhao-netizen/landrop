@@ -1097,3 +1097,194 @@ button { cursor: pointer; }
   font-size: 12px;
   line-height: 1.5;
 }
+
+/* ============================== 纯享版：锁屏 / 配对 / 安全设置 ============================== */
+
+.mini-btn.danger { color: #c0392b; }
+.mini-btn.danger:hover { background: #fff1f1; border-color: #ffc9c9; color: #b42318; }
+
+.modal-card.settings-card {
+  max-height: calc(100vh - 40px);
+  overflow-y: auto;
+}
+
+/* ---------- 锁屏 ---------- */
+.lock-screen {
+  position: fixed;
+  inset: 0;
+  z-index: 60;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  background:
+    radial-gradient(1100px 520px at 12% -10%, #dbe6ff 0%, rgba(219, 230, 255, 0) 60%),
+    radial-gradient(900px 480px at 100% 110%, #d7f2ea 0%, rgba(215, 242, 234, 0) 58%),
+    #f3f5fa;
+}
+.lock-card {
+  position: relative;
+  width: min(400px, 100%);
+  padding: 30px 28px 22px;
+  border-radius: 20px;
+  background: #fff;
+  border: 1px solid var(--line);
+  box-shadow: var(--shadow-lg);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  animation: pop 0.2s ease-out;
+}
+.lock-badge {
+  position: absolute;
+  top: 16px;
+  right: 16px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  background: var(--accent-soft);
+  color: var(--accent-dark);
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+}
+.lock-icon {
+  width: 56px;
+  height: 56px;
+  margin-bottom: 12px;
+  border-radius: 18px;
+  background: linear-gradient(135deg, #4f8dff, #2f6bff);
+  color: #fff;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  box-shadow: 0 10px 22px rgba(47, 107, 255, 0.28);
+}
+.lock-card h2 { margin: 0 0 6px; font-size: 18px; }
+.lock-desc { margin: 0 0 16px; font-size: 12.5px; line-height: 1.65; color: var(--text-2); }
+.lock-form {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  text-align: left;
+}
+.lock-form .pro-form { gap: 8px; }
+.lock-form .primary-btn { width: 100%; }
+.lock-hint { margin: 0; font-size: 11px; line-height: 1.6; color: var(--text-3); text-align: center; }
+.lock-foot {
+  width: 100%;
+  margin-top: 16px;
+  padding-top: 12px;
+  border-top: 1px solid var(--line);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+.lock-fp { font-size: 11px; color: var(--text-3); letter-spacing: 0.04em; word-break: break-all; text-align: left; }
+.lock-foot .mini-btn { flex: none; padding: 5px 10px; }
+
+/* ---------- 纯享版表单控件 ---------- */
+.pro-form { display: flex; flex-direction: column; gap: 10px; }
+.pro-input {
+  width: 100%;
+  min-width: 0;
+  padding: 9px 11px;
+  border: 1px solid var(--line-strong);
+  border-radius: 10px;
+  background: #fbfcfe;
+  font-size: 13px;
+  color: var(--text);
+  outline: none;
+  transition: border-color 0.15s, box-shadow 0.15s;
+}
+.pro-input.mono { font-family: Consolas, "Cascadia Mono", ui-monospace, monospace; }
+.pro-input:focus { border-color: var(--accent); box-shadow: 0 0 0 3px rgba(47, 107, 255, 0.14); background: #fff; }
+.pro-input-sm { width: 84px; flex: none; text-align: center; }
+.pro-inline { display: flex; align-items: center; justify-content: flex-end; gap: 10px; flex-wrap: wrap; }
+.pro-inline-form { justify-content: space-between; }
+.pro-inline .mini-btn { padding: 6px 12px; flex: none; }
+.pro-msg { flex: 1; min-width: 0; font-size: 11.5px; line-height: 1.5; color: var(--text-3); word-break: break-word; }
+.pro-msg.bad { color: #c0392b; }
+.pro-msg.good { color: #1a7f4b; }
+.pro-line { height: 1px; background: var(--line); margin: 14px 0; }
+.pro-sec { display: flex; flex-direction: column; gap: 10px; margin-top: 16px; padding-top: 14px; border-top: 1px dashed var(--line-strong); }
+.pro-sec-title { font-size: 13px; font-weight: 700; color: var(--text); }
+
+/* ---------- 可信设备列表 ---------- */
+.pro-trusted { display: flex; flex-direction: column; gap: 8px; max-height: 210px; overflow-y: auto; }
+.pro-trusted-empty {
+  padding: 12px;
+  border: 1px dashed var(--line-strong);
+  border-radius: 12px;
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--text-3);
+  text-align: center;
+}
+.trusted-item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 9px 10px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: #f8fafd;
+}
+.trusted-item .avatar { width: 34px; height: 34px; font-size: 13px; position: relative; }
+.trusted-meta { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 1px; }
+.trusted-name { font-size: 12.5px; font-weight: 600; color: var(--text); display: flex; align-items: center; gap: 6px; }
+.trusted-state { font-style: normal; font-size: 10.5px; font-weight: 600; padding: 1px 6px; border-radius: 999px; background: #eef1f6; color: var(--text-3); }
+.trusted-state.on { background: #e3f7ec; color: #16794a; }
+.trusted-sub { font-size: 11px; color: var(--text-3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.trusted-item .mini-btn { flex: none; padding: 5px 10px; }
+
+/* ---------- 配对弹窗 ---------- */
+.modal-card.pair-card {
+  width: min(700px, 100%);
+  max-height: calc(100vh - 40px);
+  overflow-y: auto;
+  align-items: stretch;
+  text-align: left;
+  padding: 20px 22px 18px;
+}
+.pair-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 18px; }
+.pair-pane {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 14px;
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  background: #f8fafd;
+  min-width: 0;
+}
+.pair-pane h3 { margin: 0; font-size: 13px; font-weight: 700; color: var(--text); }
+.pair-row { display: flex; flex-direction: column; gap: 2px; font-size: 11.5px; color: var(--text-3); }
+.pair-row b { font-size: 12.5px; font-weight: 600; color: var(--text); word-break: break-all; }
+.pair-code-box {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+  padding: 12px 10px;
+  border-radius: 12px;
+  background: #fff;
+  border: 1px solid #cfdcff;
+  box-shadow: inset 0 0 0 3px rgba(47, 107, 255, 0.06);
+}
+.pair-code {
+  font-size: 30px;
+  font-weight: 700;
+  letter-spacing: 0.32em;
+  padding-left: 0.32em;
+  color: var(--accent-dark);
+  user-select: all;
+}
+.pair-countdown { font-size: 11px; color: var(--text-3); }
+.pair-actions { display: flex; gap: 8px; }
+.pair-actions .mini-btn { padding: 6px 12px; }
+@media (max-width: 720px) {
+  .pair-grid { grid-template-columns: 1fr; }
+}

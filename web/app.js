@@ -35,6 +35,12 @@
     settings: null
   };
 
+  // ===== 纯享版状态（由 /api/health 的 edition 决定，简洁版保持 false 完全不受影响） =====
+  var IS_PRO = false;
+  var proInfo = null;
+  var lockMode = '';
+  var pairing = { code: '', remaining: 0, timer: null };
+
   var dom = {};
   var es = null;
   var reconnectTimer = null;
@@ -272,7 +278,7 @@
         if (Object.prototype.hasOwnProperty.call(options.headers, key)) headers[key] = options.headers[key];
       }
     }
-    if (state.token) headers['X-Landrop-Token'] = state.token;
+    if (!IS_PRO && state.token) headers['X-Landrop-Token'] = state.token;
     var init = { method: options.method || 'GET', headers: headers };
     if (options.body !== undefined) init.body = options.body;
     // 给普通接口加 20 秒超时，避免服务异常时按钮/加载状态永远卡住
@@ -286,8 +292,14 @@
     return fetch(path, init).then(function (res) {
       clearTimer();
       if (res.status === 401) {
-        showAuthModal();
-        var err = new Error('需要配对 PIN');
+        var err;
+        if (IS_PRO) {
+          handleLocked();
+          err = new Error('已锁定，请重新输入主密码解锁');
+        } else {
+          showAuthModal();
+          err = new Error('需要配对 PIN');
+        }
         err.unauthorized = true;
         throw err;
       }
@@ -432,19 +444,24 @@
       var discoveryOn = !!(state.health && state.health.discovery);
       dom.chatTitle.textContent = '局域网群聊';
       dom.chatSubtitle.textContent = peers.length
-        ? (online + ' 台设备在线 · 共 ' + peers.length + ' 台已连接 · 发送给全部已连接设备')
-        : (discoveryOn
-            ? '等待发现局域网设备…（可点右上角 + 手动添加）'
-            : '隐私模式：不广播、不自动发现；点右上角 + 手动添加对方 IP 与端口');
+        ? (IS_PRO
+            ? (online + ' 台可信设备在线 · 共 ' + peers.length + ' 台已配对 · 端到端加密传输')
+            : (online + ' 台设备在线 · 共 ' + peers.length + ' 台已连接 · 发送给全部已连接设备'))
+        : (IS_PRO
+            ? '还没有配对的可信设备 · 点击右上角 + 生成或输入配对码完成配对'
+            : (discoveryOn
+                ? '等待发现局域网设备…（可点右上角 + 手动添加）'
+                : '隐私模式：不广播、不自动发现；点右上角 + 手动添加对方 IP 与端口'));
       dom.chatAvatar.textContent = '群';
       dom.chatAvatar.style.background = GROUP_GRADIENT;
-      dom.messageInput.placeholder = '发消息到 局域网群聊…';
+      dom.messageInput.placeholder = IS_PRO ? '发消息到 可信设备群聊…' : '发消息到 局域网群聊…';
       dom.dropHint.textContent = '将发送到：局域网群聊';
     } else {
       var p = state.peers.get(active);
       if (!p) { state.active = MSG_GROUP; updateHeader(); return; }
       dom.chatTitle.textContent = p.name || '未命名设备';
-      dom.chatSubtitle.textContent = (p.online ? '在线' : '离线') + ' · ' + p.ip + ':' + p.http_port + (p.manual ? ' · 手动添加' : '');
+      dom.chatSubtitle.textContent = (p.online ? '在线' : '离线') + ' · ' + p.ip + ':' + p.http_port
+        + (IS_PRO ? ' · 端到端加密' : (p.manual ? ' · 手动添加' : ''));
       dom.chatAvatar.textContent = initialOf(p.name);
       dom.chatAvatar.style.background = avatarBg(p.device_id);
       dom.messageInput.placeholder = '发消息给 ' + (p.name || '对方') + '…';
@@ -522,9 +539,11 @@
     if (!peers.length) {
       var discoveryOn = !!(state.health && state.health.discovery);
       html += '<div class="conv-empty">还没有连接其它设备。<br>'
-        + (discoveryOn
-            ? '请确认对方已启动 LanDrop 且在同一局域网；<br>若广播被拦截，点右上角 <b>+</b> 手动添加 IP。'
-            : '默认不广播、不自动发现（隐私模式）。<br>请把对方窗口左上角显示的 IP:端口，<br>点右上角 <b>+</b> 手动添加。')
+        + (IS_PRO
+            ? '纯享版仅与已配对的可信设备通信。<br>点击右上角 <b>+</b> 生成配对码，<br>或输入对方配对码与地址完成配对。'
+            : (discoveryOn
+                ? '请确认对方已启动 LanDrop 且在同一局域网；<br>若广播被拦截，点右上角 <b>+</b> 手动添加 IP。'
+                : '默认不广播、不自动发现（隐私模式）。<br>请把对方窗口左上角显示的 IP:端口，<br>点右上角 <b>+</b> 手动添加。'))
         + '</div>';
     }
     dom.convList.innerHTML = html;
@@ -679,13 +698,13 @@
 
   function fileDownloadUrl(id) {
     var url = '/api/files/' + encodeURIComponent(id) + '/download';
-    if (state.token) url += '?token=' + encodeURIComponent(state.token);
+    if (!IS_PRO && state.token) url += '?token=' + encodeURIComponent(state.token);
     return url;
   }
 
   function filePreviewUrl(id) {
     var url = '/api/files/' + encodeURIComponent(id) + '/raw';
-    if (state.token) url += '?token=' + encodeURIComponent(state.token);
+    if (!IS_PRO && state.token) url += '?token=' + encodeURIComponent(state.token);
     return url;
   }
 
@@ -909,7 +928,7 @@
     xhr.setRequestHeader('X-Filename', encodeURIComponent(item.name));
     xhr.setRequestHeader('X-From-Id', state.health.device_id);
     xhr.setRequestHeader('X-From-Name', encodeURIComponent(state.health.device_name || ''));
-    if (state.token) xhr.setRequestHeader('X-Landrop-Token', state.token);
+    if (!IS_PRO && state.token) xhr.setRequestHeader('X-Landrop-Token', state.token);
     // 群聊传 "all"（服务端解析为全部在线设备）；私聊传对端 device_id
     xhr.setRequestHeader('X-Target-Peer', target);
 
@@ -951,7 +970,8 @@
       } else if (xhr.status === 401) {
         state.uploads.delete(id);
         renderUploadItems();
-        showAuthModal();
+        if (IS_PRO) handleLocked();
+        else showAuthModal();
       } else {
         failUpload(item, (data && data.error) || ('上传失败（HTTP ' + xhr.status + '）'));
       }
@@ -1151,13 +1171,22 @@
     reconnectTimer = window.setTimeout(function () {
       reconnectTimer = null;
       if (!state.started || state.exited) return;
-      // 先确认 token 是否仍然有效，避免无效凭据下无限重连
-      var probe = state.health && state.health.auth_required
-        ? fetch('/api/peers', { headers: state.token ? { 'X-Landrop-Token': state.token } : {} }).then(function (r) {
-            if (r.status === 401) { closeSSE(); showAuthModal(); return false; }
-            return true;
-          }, function () { return true; })
-        : Promise.resolve(true);
+      // 先确认凭据是否仍然有效，避免无效凭据下无限重连
+      var probe;
+      if (IS_PRO) {
+        // 纯享版使用 HttpOnly 会话 Cookie；服务端自动锁定后返回 401 → 回到锁屏
+        probe = fetch('/api/peers').then(function (r) {
+          if (r.status === 401) { closeSSE(); handleLocked(); return false; }
+          return true;
+        }, function () { return true; });
+      } else if (state.health && state.health.auth_required) {
+        probe = fetch('/api/peers', { headers: state.token ? { 'X-Landrop-Token': state.token } : {} }).then(function (r) {
+          if (r.status === 401) { closeSSE(); showAuthModal(); return false; }
+          return true;
+        }, function () { return true; });
+      } else {
+        probe = Promise.resolve(true);
+      }
       probe.then(function (ok) {
         if (ok && state.started) connectSSE();
       });
@@ -1166,7 +1195,9 @@
 
   function exitApp() {
     if (state.exited) return;
-    if (!window.confirm('退出 LanDrop？\n\n将停止本机服务并关闭聊天窗口，托盘图标也会移除。\n其它设备会看到你离线，无法再向你发送消息或文件。')) return;
+    if (!window.confirm(IS_PRO
+      ? '退出 LanDrop 纯享版？\n\n将停止本机加密服务与界面并移除托盘图标。\n其它可信设备会看到你离线。'
+      : '退出 LanDrop？\n\n将停止本机服务并关闭聊天窗口，托盘图标也会移除。\n其它设备会看到你离线，无法再向你发送消息或文件。')) return;
     api('/api/shutdown', { method: 'POST' }).then(function () {
       markExited();
     }).catch(function (err) {
@@ -1179,14 +1210,23 @@
     state.exited = true;
     closeSSE();
     setSSE('offline');
+    if (IS_PRO) hideLockScreen();
     if (dom.sseStatusText) dom.sseStatusText.textContent = '已退出';
-    if (dom.exitOverlay) dom.exitOverlay.classList.remove('hidden');
+    if (dom.exitOverlay) {
+      if (IS_PRO) {
+        var title = $('exit-overlay-title');
+        var desc = $('exit-overlay-desc');
+        if (title) title.textContent = 'LanDrop 纯享版已退出';
+        if (desc) desc.textContent = '本机加密服务与界面已停止，聊天窗口即将自动关闭，托盘图标也会移除。再次启动程序并解锁主密码即可恢复；其它可信设备会看到本机离线。';
+      }
+      dom.exitOverlay.classList.remove('hidden');
+    }
   }
 
   function connectSSE() {
     closeSSE();
     setSSE('connecting');
-    var url = '/api/events' + (state.token ? ('?token=' + encodeURIComponent(state.token)) : '');
+    var url = '/api/events' + (!IS_PRO && state.token ? ('?token=' + encodeURIComponent(state.token)) : '');
     try {
       es = new EventSource(url);
     } catch (e) {
@@ -1200,7 +1240,9 @@
       sseOpenedOnce = true;
       setSSE('online');
       if (wasOpened) {
-        refreshAll().catch(function () { /* 忽略刷新失败 */ });
+        refreshAll().then(function () {
+          if (IS_PRO) refreshProInfo();
+        }).catch(function () { /* 忽略刷新失败 */ });
       }
     };
     es.onerror = function () {
@@ -1366,23 +1408,438 @@
     });
   }
 
+  /* ============================== 纯享版：锁屏 / 主密码 ============================== */
+  // 纯享版认证全部依赖同源 HttpOnly Cookie（ld_launch + ld_session），JS 不保存任何口令；
+  // 首次打开窗口设置主密码，之后锁定 / 自动锁定后输入主密码解锁。
+
+  function postJson(path, payload) {
+    return fetch(path, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload || {})
+    }).then(function (res) {
+      return res.text().then(function (text) {
+        var data = null;
+        try { data = text ? JSON.parse(text) : null; } catch (e) { data = null; }
+        if (!res.ok) {
+          var err = new Error((data && data.error) || ('请求失败（HTTP ' + res.status + '）'));
+          err.status = res.status;
+          throw err;
+        }
+        return data || {};
+      });
+    }, function () {
+      var err = new Error('无法连接本机 LanDrop 服务，请确认程序仍在运行');
+      err.network = true;
+      throw err;
+    });
+  }
+
+  // 启动令牌只用于首次下发 ld_launch Cookie，读到后立即从地址栏移除
+  function stripLaunchParam() {
+    try {
+      var u = new URL(window.location.href);
+      if (u.searchParams.has('launch')) {
+        u.searchParams.delete('launch');
+        window.history.replaceState(null, '', u.pathname + (u.search ? u.search : ''));
+      }
+    } catch (e) { /* 忽略 */ }
+  }
+
+  function bootPro() {
+    return fetch('/api/auth/status', { headers: { 'Accept': 'application/json' } }).then(function (res) {
+      return res.json();
+    }).catch(function () { return null; }).then(function (st) {
+      if (!st || !st.ok) {
+        setSSE('offline');
+        showBootError('无法读取纯享版认证状态', '请确认本机程序仍在运行；也可以右键系统托盘里的 LanDrop 图标选择「打开主界面」或「退出 LanDrop」，然后重新启动。');
+        return;
+      }
+      if (st.initialized && st.authenticated) {
+        hideBootError();
+        return startApp();
+      }
+      setSSE('offline');
+      hideBootError();
+      showLockScreen(st.initialized ? 'login' : 'setup');
+    });
+  }
+
+  function setLockError(which, text) {
+    var el = which === 'setup' ? dom.lockSetupError : dom.lockLoginError;
+    if (!el) return;
+    el.textContent = text || '';
+    el.classList.toggle('hidden', !text);
+  }
+
+  function showLockScreen(mode, message) {
+    if (!dom.lockScreen) return;
+    lockMode = mode === 'setup' ? 'setup' : 'login';
+    dom.lockScreen.classList.remove('hidden');
+    dom.lockSetupForm.classList.toggle('hidden', lockMode !== 'setup');
+    dom.lockLoginForm.classList.toggle('hidden', lockMode !== 'login');
+    dom.lockTitle.textContent = lockMode === 'setup' ? '设置主密码' : '解锁 LanDrop 纯享版';
+    dom.lockDesc.textContent = lockMode === 'setup'
+      ? '首次使用纯享版，请先设置本机主密码。之后每次打开窗口都需要输入主密码解锁；纯享版仅可通过桌面程序在本机访问，不提供浏览器远程访问。'
+      : '请输入主密码以解锁本机工作台。纯享版仅可通过桌面程序在本机访问，不提供任何网页服务。';
+    setLockError('setup', '');
+    setLockError('login', '');
+    if (message) setLockError(lockMode, message);
+    if (lockMode === 'setup') {
+      dom.lockNewPwd.value = '';
+      dom.lockNewPwd2.value = '';
+      window.setTimeout(function () { dom.lockNewPwd.focus(); }, 40);
+    } else {
+      dom.lockPwd.value = '';
+      window.setTimeout(function () { dom.lockPwd.focus(); }, 40);
+    }
+  }
+
+  function hideLockScreen() {
+    if (dom.lockScreen) dom.lockScreen.classList.add('hidden');
+    setLockError('setup', '');
+    setLockError('login', '');
+    lockMode = '';
+  }
+
+  // 会话失效 / 手动锁定 / 自动锁定：断开实时通道并清空内存中的聊天数据，回到锁屏
+  function handleLocked() {
+    closeSSE();
+    setSSE('offline');
+    if (state.started || state.messages.size || state.files.size || state.peers.size) {
+      state.started = false;
+      state.messages = new Map();
+      state.files = new Map();
+      state.peers = new Map();
+      state.fileTargets = {};
+      state.uploads.clear();
+      state.unread = Object.create(null);
+      state.active = MSG_GROUP;
+      if (dom.feed) dom.feed.innerHTML = '';
+      if (dom.convList) dom.convList.innerHTML = '';
+      if (uploadZone) uploadZone.innerHTML = '';
+      closeViewer();
+      if (dom.settingsModal) dom.settingsModal.classList.add('hidden');
+      if (dom.pairModal) dom.pairModal.classList.add('hidden');
+      stopPairCode();
+    }
+    hideAuthModal();
+    if (!state.exited) showLockScreen('login');
+  }
+
+  function submitLockSetup(e) {
+    e.preventDefault();
+    var p1 = dom.lockNewPwd.value;
+    var p2 = dom.lockNewPwd2.value;
+    if (p1.length < 8) { setLockError('setup', '主密码至少 8 位'); dom.lockNewPwd.focus(); return; }
+    if (p1.length > 128) { setLockError('setup', '主密码过长（最多 128 位）'); dom.lockNewPwd.focus(); return; }
+    if (p1 !== p2) { setLockError('setup', '两次输入的主密码不一致'); dom.lockNewPwd2.focus(); return; }
+    dom.lockSetupBtn.disabled = true;
+    dom.lockSetupBtn.textContent = '设置中…';
+    postJson('/api/auth/setup', { password: p1 }).then(function () {
+      hideLockScreen();
+      hideBootError();
+      showToast('主密码已设置', 'success', 1800);
+      return startApp();
+    }).catch(function (err) {
+      setLockError('setup', (err && err.message) ? err.message : '设置失败');
+    }).then(function () {
+      dom.lockSetupBtn.disabled = false;
+      dom.lockSetupBtn.textContent = '设置并进入';
+    });
+  }
+
+  function submitLockLogin(e) {
+    e.preventDefault();
+    var pwd = dom.lockPwd.value;
+    if (!pwd) { setLockError('login', '请输入主密码'); dom.lockPwd.focus(); return; }
+    dom.lockLoginBtn.disabled = true;
+    dom.lockLoginBtn.textContent = '解锁中…';
+    postJson('/api/auth/login', { password: pwd }).then(function () {
+      hideLockScreen();
+      hideBootError();
+      return startApp();
+    }).catch(function (err) {
+      setLockError('login', (err && err.message) ? err.message : '解锁失败');
+      try { dom.lockPwd.select(); } catch (e) { /* 忽略 */ }
+    }).then(function () {
+      dom.lockLoginBtn.disabled = false;
+      dom.lockLoginBtn.textContent = '解锁';
+    });
+  }
+
+  function lockNow() {
+    api('/api/auth/logout', { method: 'POST' }).catch(function () { /* 忽略 */ }).then(function () {
+      handleLocked();
+      showToast('已锁定', 'info', 1500);
+    });
+  }
+
+  /* ============================== 纯享版：配对 / 可信设备 / 安全设置 ============================== */
+
+  function proLocalAddr() {
+    if (!proInfo) return '';
+    var ips = Array.isArray(proInfo.lan_ips) ? proInfo.lan_ips : [];
+    var host = ips.length ? ips[0] : '127.0.0.1';
+    return host + ':' + (proInfo.lan_port || '');
+  }
+
+  function refreshProInfo() {
+    if (!IS_PRO) return Promise.resolve(null);
+    return api('/api/pro/info').then(function (info) {
+      proInfo = info || null;
+      renderProIdentity();
+      renderPairState();
+      renderProSettings();
+      return info;
+    }).catch(function () { return null; });
+  }
+
+  function renderProIdentity() {
+    if (!proInfo) return;
+    var addr = proLocalAddr();
+    if (dom.lanUrlText) dom.lanUrlText.textContent = addr || ('加密端口 ' + ((state.health && state.health.http_port) || ''));
+    if (dom.lanUrlChip) dom.lanUrlChip.title = '点击复制本机配对地址：' + addr;
+    if (dom.pairLocalAddr) dom.pairLocalAddr.textContent = addr || '--';
+    if (dom.pairLocalFp) dom.pairLocalFp.textContent = proInfo.fingerprint || '--';
+    if (dom.lockFingerprint) dom.lockFingerprint.textContent = proInfo.fingerprint ? ('设备指纹 ' + proInfo.fingerprint) : '';
+    if (dom.footHint) dom.footHint.textContent = '纯享版：端到端加密 · 仅可信设备互信 · 仅本机桌面窗口可访问';
+    if (dom.lockBtn) dom.lockBtn.classList.remove('hidden');
+    if (dom.proSettingsSection) dom.proSettingsSection.classList.remove('hidden');
+    if (dom.toggleManualPeerBtn) dom.toggleManualPeerBtn.title = '配对可信设备';
+  }
+
+  function renderProSettings() {
+    if (!IS_PRO || !proInfo) return;
+    if (dom.proAutoLockInput) dom.proAutoLockInput.value = proInfo.auto_lock_minutes || 15;
+    renderTrusted();
+  }
+
+  function renderTrusted() {
+    if (!dom.proTrustedList) return;
+    var list = (proInfo && proInfo.trusted) || [];
+    if (!list.length) {
+      dom.proTrustedList.innerHTML = '<div class="pro-trusted-empty">还没有已配对的可信设备。点击会话列表右上角「+」生成配对码，或输入对方地址与配对码完成配对。</div>';
+      return;
+    }
+    var html = '';
+    list.forEach(function (d) {
+      var online = !!d.online;
+      var addr = (d.ip || '') + ':' + (d.http_port || '');
+      html += '<div class="trusted-item">'
+        + '<span class="avatar" style="background:' + avatarBg(d.device_id || d.name) + '"><span>' + esc(initialOf(d.name)) + '</span><i class="presence' + (online ? ' online' : '') + '"></i></span>'
+        + '<span class="trusted-meta">'
+        + '<span class="trusted-name">' + esc(d.name || '未命名设备') + '<em class="trusted-state' + (online ? ' on' : '') + '">' + (online ? '在线' : '离线') + '</em></span>'
+        + '<span class="trusted-sub mono" title="设备身份指纹">' + esc(d.fingerprint || '') + '</span>'
+        + '<span class="trusted-sub">' + esc(addr) + (d.paired_at ? ' · 配对于 ' + esc(fmtSeparator(d.paired_at)) : '') + '</span>'
+        + '</span>'
+        + '<button type="button" class="mini-btn danger" data-remove-trusted="' + esc(d.device_id || '') + '" data-trusted-name="' + esc(d.name || '') + '">移除</button>'
+        + '</div>';
+    });
+    dom.proTrustedList.innerHTML = html;
+  }
+
+  function removeTrusted(id, name) {
+    if (!id) return;
+    if (!window.confirm('移除可信设备「' + (name || '该设备') + '」？\n\n移除后双方将无法再建立加密会话，需要重新配对方可通信。')) return;
+    api('/api/pro/trusted/' + encodeURIComponent(id), { method: 'DELETE' }).then(function () {
+      showToast('已移除可信设备', 'info', 1600);
+      return refreshProInfo().then(function () { return refreshAll(false); });
+    }).catch(handleErr);
+  }
+
+  function setProMsg(id, text, ok) {
+    var el = $(id);
+    if (!el) return;
+    el.textContent = text || '';
+    el.classList.toggle('bad', !!text && !ok);
+    el.classList.toggle('good', !!text && !!ok);
+  }
+
+  function openPairModal() {
+    if (!dom.pairModal) return;
+    dom.pairModal.classList.remove('hidden');
+    setProMsg('pair-msg', '');
+    refreshProInfo();
+    window.setTimeout(function () { if (dom.pairPeerAddr) dom.pairPeerAddr.focus(); }, 40);
+  }
+
+  function closePairModal() {
+    if (dom.pairModal) dom.pairModal.classList.add('hidden');
+  }
+
+  function updatePairCountdown() {
+    if (!dom.pairCountdown) return;
+    dom.pairCountdown.textContent = '剩余 ' + Math.max(0, pairing.remaining) + ' 秒（5 分钟内有效，仅可使用一次）';
+  }
+
+  function stopPairCode() {
+    if (pairing.timer) { window.clearInterval(pairing.timer); pairing.timer = null; }
+    pairing.code = '';
+    pairing.remaining = 0;
+    if (dom.pairCodeBox) dom.pairCodeBox.classList.add('hidden');
+    if (dom.pairStartBtn) dom.pairStartBtn.classList.remove('hidden');
+    if (dom.pairCancelBtn) dom.pairCancelBtn.classList.add('hidden');
+  }
+
+  function showPairCode(code, remaining) {
+    if (!dom.pairCodeBox || !code) return;
+    pairing.code = code;
+    pairing.remaining = Number(remaining) > 0 ? Number(remaining) : 300;
+    dom.pairCodeBox.classList.remove('hidden');
+    dom.pairCode.textContent = code;
+    dom.pairStartBtn.classList.add('hidden');
+    dom.pairCancelBtn.classList.remove('hidden');
+    if (pairing.timer) { window.clearInterval(pairing.timer); pairing.timer = null; }
+    updatePairCountdown();
+    pairing.timer = window.setInterval(function () {
+      pairing.remaining -= 1;
+      if (pairing.remaining <= 0) { stopPairCode(); return; }
+      updatePairCountdown();
+    }, 1000);
+  }
+
+  function renderPairState() {
+    if (!IS_PRO || !proInfo || !proInfo.pairing) return;
+    var p = proInfo.pairing;
+    if (p.active && p.code) {
+      if (pairing.code !== p.code || !pairing.timer) showPairCode(p.code, p.expires_in);
+    } else if (pairing.code) {
+      stopPairCode();
+    }
+  }
+
+  function startPairing() {
+    if (dom.pairStartBtn.disabled) return;
+    dom.pairStartBtn.disabled = true;
+    setProMsg('pair-msg', '');
+    api('/api/pro/pair/start', { method: 'POST' }).then(function (data) {
+      if (data && data.ok && data.code) {
+        showPairCode(data.code, data.expires_in);
+        if (data.lan_ips && data.lan_port && proInfo) {
+          proInfo.lan_ips = data.lan_ips;
+          proInfo.lan_port = data.lan_port;
+          renderProIdentity();
+        }
+        showToast('配对码已生成，请在另一台设备输入', 'success', 2000);
+      }
+    }).catch(handleErr).then(function () {
+      dom.pairStartBtn.disabled = false;
+    });
+  }
+
+  function cancelPairing() {
+    api('/api/pro/pair/cancel', { method: 'POST' }).catch(function () { /* 忽略 */ }).then(function () {
+      stopPairCode();
+      showToast('已取消配对码', 'info', 1500);
+    });
+  }
+
+  function connectPair(e) {
+    e.preventDefault();
+    var addr = (dom.pairPeerAddr.value || '').trim();
+    var code = (dom.pairPeerCode.value || '').trim();
+    if (!addr) { setProMsg('pair-msg', '请填写对方地址（IP 或 IP:端口）'); dom.pairPeerAddr.focus(); return; }
+    if (!/^\d{6}$/.test(code)) { setProMsg('pair-msg', '请输入对方生成的 6 位数字配对码'); dom.pairPeerCode.focus(); return; }
+    dom.pairConnectBtn.disabled = true;
+    dom.pairConnectBtn.textContent = '配对中…';
+    setProMsg('pair-msg', '正在与 ' + addr + ' 进行加密握手…');
+    api('/api/pro/pair/connect', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ address: addr, code: code })
+    }).then(function (data) {
+      if (data && data.ok) {
+        setProMsg('pair-msg', '');
+        showToast('配对成功「' + ((data.peer && data.peer.name) || addr) + '」已加入可信设备', 'success', 2600);
+        dom.pairPeerAddr.value = '';
+        dom.pairPeerCode.value = '';
+        return refreshProInfo().then(function () { return refreshAll(true); });
+      }
+      setProMsg('pair-msg', '配对失败');
+    }).catch(function (err) {
+      if (!err || !err.unauthorized) setProMsg('pair-msg', (err && err.message) ? err.message : '配对失败，请核对地址与配对码');
+    }).then(function () {
+      dom.pairConnectBtn.disabled = false;
+      dom.pairConnectBtn.textContent = '配对连接';
+    });
+  }
+
+  function submitProPassword(e) {
+    e.preventDefault();
+    var cur = dom.proCurPwd.value;
+    var n1 = dom.proNewPwd.value;
+    var n2 = dom.proNewPwd2.value;
+    if (!cur) { setProMsg('pro-pwd-msg', '请输入当前主密码'); dom.proCurPwd.focus(); return; }
+    if (n1.length < 8) { setProMsg('pro-pwd-msg', '新主密码至少 8 位'); dom.proNewPwd.focus(); return; }
+    if (n1 !== n2) { setProMsg('pro-pwd-msg', '两次输入的新主密码不一致'); dom.proNewPwd2.focus(); return; }
+    dom.proPwdSaveBtn.disabled = true;
+    dom.proPwdSaveBtn.textContent = '修改中…';
+    setProMsg('pro-pwd-msg', '');
+    api('/api/auth/change-password', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ current: cur, new_password: n1 })
+    }).then(function () {
+      dom.proCurPwd.value = '';
+      dom.proNewPwd.value = '';
+      dom.proNewPwd2.value = '';
+      setProMsg('pro-pwd-msg', '主密码已修改，其它已解锁窗口需重新解锁', true);
+      showToast('主密码已修改', 'success', 2200);
+    }).catch(function (err) {
+      if (err && err.unauthorized) return;
+      setProMsg('pro-pwd-msg', (err && err.message) ? err.message : '修改失败');
+    }).then(function () {
+      dom.proPwdSaveBtn.disabled = false;
+      dom.proPwdSaveBtn.textContent = '修改主密码';
+    });
+  }
+
+  function submitAutoLock(e) {
+    e.preventDefault();
+    var m = Number(dom.proAutoLockInput.value);
+    if (!isFinite(m) || Math.floor(m) !== m || m < 5 || m > 240) {
+      showToast('自动锁定时间需为 5–240 的整数分钟', 'error');
+      dom.proAutoLockInput.focus();
+      return;
+    }
+    api('/api/auth/auto-lock', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ minutes: m })
+    }).then(function (data) {
+      if (proInfo && data && typeof data.auto_lock_minutes === 'number') proInfo.auto_lock_minutes = data.auto_lock_minutes;
+      showToast('自动锁定已设为 ' + ((data && data.auto_lock_minutes) || m) + ' 分钟', 'success', 1800);
+    }).catch(handleErr);
+  }
+
   /* ============================== 启动流程 ============================== */
 
   function applyHealth(health) {
     state.health = health;
-    document.title = 'LanDrop · ' + (health.device_name || '');
+    if (health.edition === 'pro') {
+      IS_PRO = true;
+      document.body.classList.add('edition-pro');
+    }
+    document.title = 'LanDrop' + (IS_PRO ? ' 纯享版' : '') + ' · ' + (health.device_name || '');
     dom.localDeviceName.textContent = health.device_name || '未命名设备';
     dom.localDeviceName.title = health.device_name || '';
     dom.meAvatar.textContent = initialOf(health.device_name);
     dom.meAvatar.style.background = GROUP_GRADIENT;
 
-    var lanUrl = health.lan_url || '';
-    if (lanUrl) {
-      dom.lanUrlText.textContent = lanUrl.replace(/^https?:\/\//, '');
-      dom.lanUrlChip.title = '点击复制本机地址并告诉对方（隐私模式下对方需手动添加此地址）：' + lanUrl;
+    if (IS_PRO) {
+      // 纯享版：窗口左上角显示加密端口（供对方配对时填写），不提供任何网页地址
+      dom.lanUrlText.textContent = '加密端口 ' + (health.http_port || '');
+      dom.lanUrlChip.title = '点击复制本机配对地址';
     } else {
-      dom.lanUrlText.textContent = '127.0.0.1:' + (health.http_port || '');
-      dom.lanUrlChip.title = '未探测到局域网地址，点击复制本机地址';
+      var lanUrl = health.lan_url || '';
+      if (lanUrl) {
+        dom.lanUrlText.textContent = lanUrl.replace(/^https?:\/\//, '');
+        dom.lanUrlChip.title = '点击复制本机地址并告诉对方（隐私模式下对方需手动添加此地址）：' + lanUrl;
+      } else {
+        dom.lanUrlText.textContent = '127.0.0.1:' + (health.http_port || '');
+        dom.lanUrlChip.title = '未探测到局域网地址，点击复制本机地址';
+      }
     }
     setClipboardEnabled(!!health.auto_clipboard_sync);
     dom.clipboardToggle.disabled = false;
@@ -1390,6 +1847,13 @@
 
   function copyLanUrl() {
     if (!state.health) return;
+    if (IS_PRO) {
+      var addr = proLocalAddr();
+      copyText(addr).then(function (ok) {
+        showToast(ok ? ('已复制本机配对地址：' + addr) : '复制失败，请手动记录', ok ? 'success' : 'error', 2200);
+      });
+      return;
+    }
     var url = state.health.lan_url || ('http://127.0.0.1:' + (state.health.http_port || 18080));
     copyText(url).then(function (ok) {
       showToast(ok ? ('已复制局域网地址：' + url) : '复制失败，请手动复制地址栏', ok ? 'success' : 'error', 2200);
@@ -1401,11 +1865,15 @@
     state.started = true;
     ensureUploadZone();
     if (already) {
-      return refreshAll(true).then(function () { connectSSE(); });
+      return refreshAll(true).then(function () {
+        connectSSE();
+        if (IS_PRO) refreshProInfo();
+      });
     }
     return refreshAll(true).then(function () {
       connectSSE();
       renderAll(true);
+      if (IS_PRO) refreshProInfo();
       if (dom.messageInput) dom.messageInput.focus();
     }).catch(function (err) {
       handleErr(err);
@@ -1507,6 +1975,10 @@
 
     loadHealthWithRetry().then(function (health) {
       applyHealth(health);
+      if (IS_PRO) {
+        stripLaunchParam();
+        return bootPro();
+      }
       if (health.auth_required) {
         if (!state.token) { setSSE('offline'); showAuthModal(); return; }
         return verifyToken(state.token).then(function (ok) {
@@ -1549,7 +2021,9 @@
   function openSettings() {
     if (!dom.settingsModal) return;
     setSettingsError('');
+    setProMsg('pro-pwd-msg', '');
     dom.settingsModal.classList.remove('hidden');
+    if (IS_PRO) refreshProInfo();
     loadSettings().then(fillSettings).catch(function (err) {
       handleErr(err);
       setSettingsError(err && err.message ? err.message : '无法读取设置');
@@ -1704,6 +2178,48 @@
     dom.openDownloadDirBtn = $('open-download-dir-btn');
     dom.openCacheDirBtn = $('open-cache-dir-btn');
     dom.clearCacheBtn = $('clear-cache-btn');
+    // 纯享版专属 DOM（简洁版页面中不存在对应节点时返回 null，相关逻辑不会执行）
+    dom.footHint = $('foot-hint');
+    dom.lockBtn = $('lock-btn');
+    dom.lockScreen = $('lock-screen');
+    dom.lockTitle = $('lock-title');
+    dom.lockDesc = $('lock-desc');
+    dom.lockSetupForm = $('lock-setup-form');
+    dom.lockNewPwd = $('lock-new-pwd');
+    dom.lockNewPwd2 = $('lock-new-pwd2');
+    dom.lockSetupError = $('lock-setup-error');
+    dom.lockSetupBtn = $('lock-setup-btn');
+    dom.lockLoginForm = $('lock-login-form');
+    dom.lockPwd = $('lock-pwd');
+    dom.lockLoginError = $('lock-login-error');
+    dom.lockLoginBtn = $('lock-login-btn');
+    dom.lockFingerprint = $('lock-fingerprint');
+    dom.lockExitBtn = $('lock-exit-btn');
+    dom.pairModal = $('pair-modal');
+    dom.pairCloseBtn = $('pair-close-btn');
+    dom.pairLocalAddr = $('pair-local-addr');
+    dom.pairLocalFp = $('pair-local-fp');
+    dom.pairCodeBox = $('pair-code-box');
+    dom.pairCode = $('pair-code');
+    dom.pairCountdown = $('pair-countdown');
+    dom.pairStartBtn = $('pair-start-btn');
+    dom.pairCancelBtn = $('pair-cancel-btn');
+    dom.pairConnectForm = $('pair-connect-form');
+    dom.pairPeerAddr = $('pair-peer-addr');
+    dom.pairPeerCode = $('pair-peer-code');
+    dom.pairMsg = $('pair-msg');
+    dom.pairConnectBtn = $('pair-connect-btn');
+    dom.proSettingsSection = $('pro-settings-section');
+    dom.proPasswordForm = $('pro-password-form');
+    dom.proCurPwd = $('pro-cur-pwd');
+    dom.proNewPwd = $('pro-new-pwd');
+    dom.proNewPwd2 = $('pro-new-pwd2');
+    dom.proPwdMsg = $('pro-pwd-msg');
+    dom.proPwdSaveBtn = $('pro-pwd-save-btn');
+    dom.proAutoLockForm = $('pro-autolock-form');
+    dom.proAutoLockInput = $('pro-autolock-input');
+    dom.proAutoLockSaveBtn = $('pro-autolock-save-btn');
+    dom.proTrustedList = $('pro-trusted-list');
   }
 
   function bindEvents() {
@@ -1750,9 +2266,11 @@
     });
 
     dom.toggleManualPeerBtn.addEventListener('click', function () {
+      if (IS_PRO) { openPairModal(); return; }
       if (dom.manualPeerForm.classList.contains('hidden')) showManualPeerForm();
       else hideManualPeerForm();
     });
+    bindProEvents();
     dom.cancelManualPeerBtn.addEventListener('click', hideManualPeerForm);
     dom.manualPeerForm.addEventListener('submit', submitManualPeer);
 
@@ -1817,6 +2335,7 @@
       if (e.key !== 'Escape') return;
       if (state.viewerFileId) closeViewer();
       else if (dom.settingsModal && !dom.settingsModal.classList.contains('hidden')) closeSettings();
+      else if (dom.pairModal && !dom.pairModal.classList.contains('hidden')) closePairModal();
     });
 
     dom.messageInput.addEventListener('input', function () {
@@ -1899,6 +2418,36 @@
     }
     window.addEventListener('focus', clearActiveUnread);
     document.addEventListener('visibilitychange', clearActiveUnread);
+  }
+
+  function bindProEvents() {
+    // 纯享版锁屏
+    if (dom.lockSetupForm) dom.lockSetupForm.addEventListener('submit', submitLockSetup);
+    if (dom.lockLoginForm) dom.lockLoginForm.addEventListener('submit', submitLockLogin);
+    if (dom.lockExitBtn) dom.lockExitBtn.addEventListener('click', exitApp);
+    if (dom.lockBtn) dom.lockBtn.addEventListener('click', lockNow);
+
+    // 配对弹窗
+    if (dom.pairCloseBtn) dom.pairCloseBtn.addEventListener('click', closePairModal);
+    if (dom.pairModal) dom.pairModal.addEventListener('click', function (e) {
+      if (e.target === dom.pairModal) closePairModal();
+    });
+    if (dom.pairStartBtn) dom.pairStartBtn.addEventListener('click', startPairing);
+    if (dom.pairCancelBtn) dom.pairCancelBtn.addEventListener('click', cancelPairing);
+    if (dom.pairConnectForm) dom.pairConnectForm.addEventListener('submit', connectPair);
+    if (dom.pairPeerCode) dom.pairPeerCode.addEventListener('input', function () {
+      var v = String(dom.pairPeerCode.value || '').replace(/\D/g, '').slice(0, 6);
+      if (v !== dom.pairPeerCode.value) dom.pairPeerCode.value = v;
+    });
+
+    // 安全设置
+    if (dom.proPasswordForm) dom.proPasswordForm.addEventListener('submit', submitProPassword);
+    if (dom.proAutoLockForm) dom.proAutoLockForm.addEventListener('submit', submitAutoLock);
+    if (dom.proTrustedList) dom.proTrustedList.addEventListener('click', function (e) {
+      var btn = e.target.closest ? e.target.closest('[data-remove-trusted]') : null;
+      if (!btn) return;
+      removeTrusted(btn.getAttribute('data-remove-trusted'), btn.getAttribute('data-trusted-name'));
+    });
   }
 
   function dragHasFiles(e) {

@@ -5,7 +5,7 @@ use crate::config::{absolutize_path, AppConfig};
 use crate::discovery::DiscoveryService;
 use crate::protocol::{
     local_ipv4_addrs, constant_time_eq, generate_id, json_escape, now_secs, parse_json, sha256_hex,
-    PeerInfo, SseEvent, TextMessage, APP_VERSION, PROTO_VERSION,
+    FileMeta, PeerInfo, SseEvent, TextMessage, APP_VERSION, PROTO_VERSION,
 };
 use crate::settings::{self, LiveSettings};
 use crate::storage::Storage;
@@ -16,6 +16,7 @@ use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
@@ -74,6 +75,52 @@ pub struct AppState {
     pub events: Arc<EventHub>,
     /// 可在界面「设置」中热更新的轻量设置（设备显示名）
     pub live: Arc<LiveSettings>,
+    /// 可选设备平面：纯享版使用「可信设备 + 端到端加密通道」，简洁版为 None（discovery + transfer）。
+    pub plane: Option<Arc<dyn PeerPlane>>,
+    /// 可选守护层：纯享版负责「仅回环 + 启动令牌 + 主密码会话」与专属路由，简洁版为 None。
+    pub guard: Option<Arc<dyn Guard>>,
+}
+
+/// 设备平面接口：设备列表与消息 / 文件 / 撤回投递的统一抽象。
+///
+/// 设计模式：策略模式 + 依赖倒置 —— 上层 HTTP 处理器只依赖该接口，
+/// 简洁版走明文局域网 HTTP（`plane = None`），纯享版走可信设备 + 端到端加密通道。
+pub trait PeerPlane: Send + Sync {
+    fn list_peers(&self) -> Vec<PeerInfo>;
+    fn online_peers(&self) -> Vec<PeerInfo> {
+        self.list_peers().into_iter().filter(|p| p.online).collect()
+    }
+    fn deliver_message(&self, peer: &PeerInfo, msg: &TextMessage, manual_clipboard: bool) -> Result<(), String>;
+    fn deliver_clipboard(
+        &self,
+        peer: &PeerInfo,
+        content: &str,
+        from_id: &str,
+        from_name: &str,
+        sha256: &str,
+        manual: bool,
+    ) -> Result<(), String>;
+    fn deliver_file(&self, peer: &PeerInfo, meta: &FileMeta, path: &Path) -> Result<(), String>;
+    fn deliver_recall(&self, peer: &PeerInfo, msg_id: &str) -> Result<(), String>;
+    /// 周期在线探测（纯享版由加密通道 ping 实现）
+    fn probe_all(&self) {}
+    /// 退出前通知所有在线设备本机离线
+    fn notify_all_offline(&self) {}
+}
+
+/// 守护层接口：纯享版在进入路由前完成访问控制，并接管认证 / 配对 / 可信设备等专属路由。
+pub trait Guard: Send + Sync {
+    fn authorize(&self, req: &ParsedRequest, from_loopback: bool) -> Result<(), (u16, String)>;
+    fn handle_route(
+        &self,
+        state: &Arc<AppState>,
+        req: &ParsedRequest,
+        reader: &mut BufReader<TcpStream>,
+    ) -> bool;
+    /// 是否仍有有效登录会话（纯享版 SSE 在自动锁定后停止推送）
+    fn any_session_active(&self) -> bool {
+        true
+    }
 }
 
 /// 启动 HTTP/1.1 + SSE 服务循环，支持 `shutdown` 标志优雅退出
@@ -99,26 +146,26 @@ pub fn run_http_server(state: Arc<AppState>, listener: TcpListener, shutdown: Ar
     }
 }
 
-struct ParsedRequest {
-    method: String,
-    path: String,
-    query: BTreeMap<String, String>,
-    headers: BTreeMap<String, String>,
+pub struct ParsedRequest {
+    pub method: String,
+    pub path: String,
+    pub query: BTreeMap<String, String>,
+    pub headers: BTreeMap<String, String>,
 }
 
 impl ParsedRequest {
-    fn header(&self, name: &str) -> Option<&str> {
+    pub fn header(&self, name: &str) -> Option<&str> {
         self.headers
             .get(&name.to_ascii_lowercase())
             .map(|s| s.as_str())
     }
 
-    fn content_length(&self) -> Option<u64> {
+    pub fn content_length(&self) -> Option<u64> {
         self.header("content-length")
             .and_then(|v| v.trim().parse::<u64>().ok())
     }
 
-    fn cookie(&self, name: &str) -> Option<String> {
+    pub fn cookie(&self, name: &str) -> Option<String> {
         let raw = self.header("cookie")?;
         for part in raw.split(';') {
             let trimmed = part.trim();
@@ -131,7 +178,7 @@ impl ParsedRequest {
         None
     }
 
-    fn extract_token(&self) -> Option<String> {
+    pub fn extract_token(&self) -> Option<String> {
         if let Some(h) = self.header("x-landrop-token") {
             let t = h.trim();
             if !t.is_empty() {
@@ -272,7 +319,7 @@ fn hex_val(b: u8) -> Option<u8> {
 }
 
 /// 字节级 Percent-Decode，正确还原多字节 UTF-8
-pub fn percent_decode(input: &str) -> String {
+pub(crate) fn percent_decode(input: &str) -> String {
     let bytes = input.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0usize;
@@ -333,7 +380,7 @@ fn ascii_fallback_filename(name: &str) -> String {
     }
 }
 
-fn read_body_limited<R: BufRead>(
+pub(crate) fn read_body_limited<R: BufRead>(
     reader: &mut R,
     content_length: u64,
     max_bytes: u64,
@@ -349,7 +396,7 @@ fn read_body_limited<R: BufRead>(
     Ok(body)
 }
 
-fn write_response(
+pub(crate) fn write_response(
     stream: &mut TcpStream,
     status: &str,
     content_type: &str,
@@ -378,7 +425,7 @@ Connection: close\r\n",
     stream.flush()
 }
 
-fn write_json(stream: &mut TcpStream, status: &str, json: &str) -> io::Result<()> {
+pub(crate) fn write_json(stream: &mut TcpStream, status: &str, json: &str) -> io::Result<()> {
     write_response(
         stream,
         status,
@@ -388,7 +435,7 @@ fn write_json(stream: &mut TcpStream, status: &str, json: &str) -> io::Result<()
     )
 }
 
-fn write_error(stream: &mut TcpStream, status: &str, message: &str) -> io::Result<()> {
+pub(crate) fn write_error(stream: &mut TcpStream, status: &str, message: &str) -> io::Result<()> {
     let body = format!("{{\"ok\":false,\"error\":{}}}", json_escape(message));
     write_json(stream, status, &body)
 }
@@ -398,6 +445,21 @@ fn auth_token(config: &AppConfig) -> Option<&str> {
         Some(config.pin.as_str())
     } else {
         None
+    }
+}
+
+fn status_line(code: u16) -> &'static str {
+    match code {
+        400 => "400 Bad Request",
+        401 => "401 Unauthorized",
+        403 => "403 Forbidden",
+        404 => "404 Not Found",
+        405 => "405 Method Not Allowed",
+        409 => "409 Conflict",
+        413 => "413 Payload Too Large",
+        429 => "429 Too Many Requests",
+        500 => "500 Internal Server Error",
+        _ => "400 Bad Request",
     }
 }
 
@@ -423,6 +485,14 @@ fn handle_connection(state: Arc<AppState>, stream: TcpStream) {
             return;
         }
     };
+
+    // 纯享版守护层：访问控制（仅回环、启动令牌、主密码会话）在一切路由之前完成
+    if let Some(guard) = &state.guard {
+        if let Err((code, msg)) = guard.authorize(&req, from_loopback) {
+            let _ = write_error(reader.get_mut(), status_line(code), &msg);
+            return;
+        }
+    }
 
     // 界面「退出程序」：仅接受本机回环地址请求（不依赖是否开启 PIN 鉴权）
     if req.method == "POST" && req.path == "/api/shutdown" {
@@ -461,6 +531,13 @@ fn handle_connection(state: Arc<AppState>, stream: TcpStream) {
             .unwrap_or(false);
         if !authorized {
             let _ = write_error(reader.get_mut(), "401 Unauthorized", "unauthorized");
+            return;
+        }
+    }
+
+    // 纯享版专属路由（首页下发启动 Cookie、健康检查、主密码登录 / 配对 / 可信设备等）
+    if let Some(guard) = &state.guard {
+        if guard.handle_route(&state, &req, &mut reader) {
             return;
         }
     }
@@ -538,7 +615,7 @@ fn handle_connection(state: Arc<AppState>, stream: TcpStream) {
             let _ = write_json(reader.get_mut(), "200 OK", &body);
         }
         ("GET", "/api/peers") => {
-            let peers = state.discovery.list_peers();
+            let peers = peer_list(&state);
             let items: Vec<String> = peers.iter().map(|p| p.to_json()).collect();
             let body = format!("[{}]", items.join(","));
             let _ = write_json(reader.get_mut(), "200 OK", &body);
@@ -763,13 +840,116 @@ fn handle_peer_bye(
     let _ = write_json(reader.get_mut(), "200 OK", &resp);
 }
 
+fn peer_list(state: &AppState) -> Vec<PeerInfo> {
+    match &state.plane {
+        Some(plane) => plane.list_peers(),
+        None => state.discovery.list_peers(),
+    }
+}
+
 fn resolve_target_peers(state: &AppState, to_id: &str) -> Vec<PeerInfo> {
-    if to_id == "all" || to_id.is_empty() {
+    if let Some(plane) = &state.plane {
+        if to_id == "all" || to_id.is_empty() {
+            plane.online_peers()
+        } else if to_id == state.config.device_id {
+            Vec::new()
+        } else {
+            plane
+                .list_peers()
+                .into_iter()
+                .filter(|p| p.device_id == to_id)
+                .collect()
+        }
+    } else if to_id == "all" || to_id.is_empty() {
         state.discovery.online_peers()
     } else if to_id == state.config.device_id {
         Vec::new()
     } else {
         state.discovery.find_peer(to_id).into_iter().collect()
+    }
+}
+
+/// 向对端投递文字消息（简洁版走明文 HTTP；纯享版走端到端加密通道）
+pub(crate) fn deliver_message_to_peer(
+    state: &AppState,
+    peer: &PeerInfo,
+    msg: &TextMessage,
+) -> Result<(), String> {
+    if let Some(plane) = &state.plane {
+        plane.deliver_message(peer, msg, false)
+    } else {
+        transfer::push_message_to_peer(peer, msg, auth_token(&state.config), state.config.http_port)
+    }
+}
+
+/// 向对端推送剪贴板（`manual = true` 表示用户手动点击「推送」）
+pub(crate) fn deliver_clipboard_to_peer(
+    state: &AppState,
+    peer: &PeerInfo,
+    content: &str,
+    from_id: &str,
+    from_name: &str,
+    sha256: &str,
+    manual: bool,
+) -> Result<(), String> {
+    if let Some(plane) = &state.plane {
+        plane.deliver_clipboard(peer, content, from_id, from_name, sha256, manual)
+    } else {
+        transfer::push_clipboard_to_peer(
+            peer,
+            content,
+            from_id,
+            from_name,
+            sha256,
+            auth_token(&state.config),
+            state.config.http_port,
+            manual,
+        )
+    }
+}
+
+/// 向对端投递文件（已落盘的本机文件）
+pub(crate) fn deliver_file_to_peer(
+    state: &AppState,
+    peer: &PeerInfo,
+    meta: &FileMeta,
+    path: &Path,
+) -> Result<(), String> {
+    if let Some(plane) = &state.plane {
+        plane.deliver_file(peer, meta, path)
+    } else {
+        let from_id = state.config.device_id.clone();
+        let from_name = state.live.device_name();
+        let private_to = if meta.is_private() {
+            Some(meta.to_id.as_str())
+        } else {
+            None
+        };
+        transfer::push_file_to_peer(
+            peer,
+            path,
+            &meta.name,
+            &from_id,
+            &from_name,
+            &meta.sha256,
+            auth_token(&state.config),
+            private_to,
+            state.config.http_port,
+        )
+        .map(|_| ())
+    }
+}
+
+/// 通知对端撤回（删除）一条本机发出的消息
+pub(crate) fn deliver_recall_to_peer(
+    state: &AppState,
+    peer: &PeerInfo,
+    msg_id: &str,
+) -> Result<(), String> {
+    if let Some(plane) = &state.plane {
+        plane.deliver_recall(peer, msg_id)
+    } else {
+        transfer::push_message_delete(peer, msg_id, auth_token(&state.config))
     }
 }
 
@@ -849,14 +1029,8 @@ fn handle_post_message(
     let mut delivery_error: Option<String> = None;
     if is_direct {
         // 私聊：同步投递并如实返回结果，界面才能明确提示「对方未收到」而不是假装已发送
-        let token = auth_token(&state.config).map(|s| s.to_string());
         for peer in &targets {
-            match transfer::push_message_to_peer(
-                peer,
-                &msg,
-                token.as_deref(),
-                state.config.http_port,
-            ) {
+            match deliver_message_to_peer(state, peer, &msg) {
                 Ok(()) => delivered += 1,
                 Err(e) => delivery_error = Some(e),
             }
@@ -864,16 +1038,10 @@ fn handle_post_message(
     } else if !targets.is_empty() {
         // 群聊/全部设备：异步推送，不阻塞页面
         let msg_for_push = msg.clone();
-        let token = auth_token(&state.config).map(|s| s.to_string());
-        let sender_port = state.config.http_port;
+        let state_for_push = Arc::clone(state);
         thread::spawn(move || {
             for peer in targets {
-                let _ = transfer::push_message_to_peer(
-                    &peer,
-                    &msg_for_push,
-                    token.as_deref(),
-                    sender_port,
-                );
+                let _ = deliver_message_to_peer(&state_for_push, &peer, &msg_for_push);
             }
         });
     }
@@ -1159,18 +1327,16 @@ fn handle_clipboard_push(
     if !targets.is_empty() {
         let from_id = state.config.device_id.clone();
         let from_name = state.live.device_name();
-        let token = auth_token(&state.config).map(|s| s.to_string());
-        let sender_port = state.config.http_port;
+        let state_for_push = Arc::clone(state);
         thread::spawn(move || {
             for peer in targets {
-                let _ = transfer::push_clipboard_to_peer(
+                let _ = deliver_clipboard_to_peer(
+                    &state_for_push,
                     &peer,
                     &content,
                     &from_id,
                     &from_name,
                     &sha256,
-                    token.as_deref(),
-                    sender_port,
                     true, // 用户手动点击「推送」
                 );
             }
@@ -1658,28 +1824,10 @@ fn handle_file_upload(
             let targets = resolve_target_peers(state, &target);
             if !targets.is_empty() {
                 if let Some((saved_meta, saved_path)) = state.storage.get_file(&meta.id) {
-                    let from_id_push = state.config.device_id.clone();
-                    let from_name_push = state.live.device_name();
-                    let private_to = if saved_meta.is_private() {
-                        Some(saved_meta.to_id.clone())
-                    } else {
-                        None
-                    };
-                    let token = auth_token(&state.config).map(|s| s.to_string());
-                    let sender_port = state.config.http_port;
+                    let state_for_push = Arc::clone(state);
                     thread::spawn(move || {
                         for peer in targets {
-                            let _ = transfer::push_file_to_peer(
-                                &peer,
-                                &saved_path,
-                                &saved_meta.name,
-                                &from_id_push,
-                                &from_name_push,
-                                &saved_meta.sha256,
-                                token.as_deref(),
-                                private_to.as_deref(),
-                                sender_port,
-                            );
+                            let _ = deliver_file_to_peer(&state_for_push, &peer, &saved_meta, &saved_path);
                         }
                     });
                 }
@@ -1805,11 +1953,11 @@ fn handle_message_delete(state: &Arc<AppState>, id: &str, stream: &mut TcpStream
         let targets = resolve_target_peers(state, &removed.to_id);
         recall_targets = targets.len();
         if !targets.is_empty() {
-            let token = auth_token(&state.config).map(|s| s.to_string());
             let msg_id = removed.id.clone();
+            let state_for_push = Arc::clone(state);
             thread::spawn(move || {
                 for peer in targets {
-                    let _ = transfer::push_message_delete(&peer, &msg_id, token.as_deref());
+                    let _ = deliver_recall_to_peer(&state_for_push, &peer, &msg_id);
                 }
             });
         }
@@ -1930,6 +2078,11 @@ X-Content-Type-Options: nosniff\r\n\
 
     let rx = state.events.subscribe();
     loop {
+        if let Some(guard) = &state.guard {
+            if !guard.any_session_active() {
+                break;
+            }
+        }
         match rx.recv_timeout(Duration::from_secs(SSE_KEEPALIVE_SECS)) {
             Ok(ev) => {
                 let payload = ev.format_sse();

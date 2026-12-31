@@ -74,7 +74,7 @@
           </label>
           <button type="button" class="mini-btn" id="push-clipboard-btn" title="把本机剪贴板推送到当前会话（仅手动触发，不会自动发送）">推送</button>
         </div>
-        <div class="foot-hint">隐私模式：不广播设备 · 默认不自动同步剪贴板 · 仅手动添加设备</div>
+        <div class="foot-hint" id="foot-hint">隐私模式：不广播设备 · 默认不自动同步剪贴板 · 仅手动添加设备</div>
       </div>
     </aside>
 
@@ -99,6 +99,13 @@
               <path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1Z"></path>
             </svg>
             <span>设置</span>
+          </button>
+          <button type="button" class="soft-btn hidden" id="lock-btn" title="立即锁定（需重新输入主密码解锁）">
+            <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <rect x="4.5" y="10.5" width="15" height="9.5" rx="2.4"></rect>
+              <path d="M8 10.5V8a4 4 0 0 1 8 0v2.5"></path>
+            </svg>
+            <span>锁定</span>
           </button>
           <button type="button" class="soft-btn danger" id="clear-conv-btn" title="清空当前会话的消息记录（仅本机）">
             <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -206,6 +213,40 @@
         </div>
         <div class="settings-error hidden" id="settings-error"></div>
       </form>
+
+      <!-- 纯享版安全设置（简洁版隐藏） -->
+      <div class="pro-sec hidden" id="pro-settings-section">
+        <div class="pro-sec-title">安全 · 主密码</div>
+        <form id="pro-password-form" class="pro-form" autocomplete="off">
+          <div class="set-field">
+            <label class="set-label" for="pro-cur-pwd">当前主密码</label>
+            <input class="pro-input" type="password" id="pro-cur-pwd" maxlength="128" autocomplete="current-password">
+          </div>
+          <div class="set-field">
+            <label class="set-label" for="pro-new-pwd">新主密码（至少 8 位）</label>
+            <input class="pro-input" type="password" id="pro-new-pwd" maxlength="128" autocomplete="new-password">
+          </div>
+          <div class="set-field">
+            <label class="set-label" for="pro-new-pwd2">确认新主密码</label>
+            <input class="pro-input" type="password" id="pro-new-pwd2" maxlength="128" autocomplete="new-password">
+          </div>
+          <div class="pro-inline">
+            <span class="pro-msg" id="pro-pwd-msg"></span>
+            <button type="submit" class="mini-btn primary" id="pro-pwd-save-btn">修改主密码</button>
+          </div>
+          <p class="set-hint">修改成功后其它已解锁窗口会立即失效，需要使用新主密码重新解锁；主密码仅在本机保存 PBKDF2 校验值。</p>
+        </form>
+        <div class="pro-line"></div>
+        <form id="pro-autolock-form" class="pro-inline pro-inline-form">
+          <label class="set-label" for="pro-autolock-input">闲置自动锁定（分钟，5–240）</label>
+          <input class="pro-input pro-input-sm" type="number" id="pro-autolock-input" min="5" max="240" step="1">
+          <button type="submit" class="mini-btn" id="pro-autolock-save-btn">保存</button>
+        </form>
+        <div class="pro-line"></div>
+        <div class="pro-sec-title">端到端加密 · 可信设备</div>
+        <div class="pro-trusted" id="pro-trusted-list"></div>
+        <p class="set-hint">所有消息与文件仅在已配对的可信设备之间经 ECDH P-256 协商 + AES-256-GCM 加密传输，不提供任何网页服务；配对时请核对设备指纹。</p>
+      </div>
     </div>
   </div>
 
@@ -226,6 +267,95 @@
         <div class="auth-error hidden" id="auth-error"></div>
         <button class="primary-btn" id="auth-submit-btn" type="submit">进入</button>
       </form>
+    </div>
+  </div>
+
+  <!-- 纯享版：设备配对弹窗（一次性 6 位配对码 + 可信设备互信） -->
+  <div class="modal hidden" id="pair-modal" role="dialog" aria-modal="true" aria-labelledby="pair-title">
+    <div class="modal-card pair-card">
+      <div class="settings-head">
+        <div>
+          <h2 id="pair-title">配对可信设备</h2>
+          <p class="settings-sub">一次性 6 位配对码 · 只需配对一次，之后自动互信并端到端加密通信</p>
+        </div>
+        <button type="button" class="icon-btn" id="pair-close-btn" title="关闭" aria-label="关闭">
+          <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"></path></svg>
+        </button>
+      </div>
+      <div class="pair-grid">
+        <section class="pair-pane">
+          <h3>本机配对信息</h3>
+          <div class="pair-row"><span>本机地址</span><b class="mono" id="pair-local-addr">--</b></div>
+          <div class="pair-row"><span>设备指纹</span><b class="mono" id="pair-local-fp">--</b></div>
+          <div class="pair-code-box hidden" id="pair-code-box">
+            <div class="pair-code mono" id="pair-code">------</div>
+            <div class="pair-countdown" id="pair-countdown">剩余 -- 秒</div>
+          </div>
+          <div class="pair-actions">
+            <button type="button" class="mini-btn primary" id="pair-start-btn">生成配对码</button>
+            <button type="button" class="mini-btn hidden" id="pair-cancel-btn">取消配对码</button>
+          </div>
+          <p class="set-hint">点击「生成配对码」后，在另一台纯享版设备上打开本窗口，输入本机地址与该 6 位配对码即可完成配对；配对码 5 分钟内有效、仅可使用一次。</p>
+        </section>
+        <section class="pair-pane">
+          <h3>连接其他设备</h3>
+          <form id="pair-connect-form" class="pro-form" autocomplete="off">
+            <div class="set-field">
+              <label class="set-label" for="pair-peer-addr">对方地址（IP 或 IP:端口）</label>
+              <input class="pro-input mono" type="text" id="pair-peer-addr" placeholder="192.168.1.25:18443" spellcheck="false">
+            </div>
+            <div class="set-field">
+              <label class="set-label" for="pair-peer-code">对方生成的 6 位配对码</label>
+              <input class="pro-input mono" type="text" id="pair-peer-code" inputmode="numeric" maxlength="6" placeholder="••••••" spellcheck="false" autocomplete="off">
+            </div>
+            <div class="pro-inline">
+              <span class="pro-msg" id="pair-msg"></span>
+              <button type="submit" class="mini-btn primary" id="pair-connect-btn">配对连接</button>
+            </div>
+          </form>
+          <p class="set-hint">连接前请先与对方核对窗口中显示的设备指纹；配对成功后双方会互相记入可信设备列表，未配对设备无法建立加密会话。</p>
+        </section>
+      </div>
+    </div>
+  </div>
+
+  <!-- 纯享版：锁屏（首次设置主密码 / 输入主密码解锁） -->
+  <div class="lock-screen hidden" id="lock-screen" role="dialog" aria-modal="true" aria-labelledby="lock-title">
+    <div class="lock-card">
+      <div class="lock-badge">纯享版</div>
+      <div class="lock-icon" aria-hidden="true">
+        <svg viewBox="0 0 24 24" width="26" height="26" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+          <rect x="4" y="10.5" width="16" height="10" rx="2.5"></rect>
+          <path d="M8 10.5V8a4 4 0 0 1 8 0v2.5"></path>
+          <circle cx="12" cy="15.5" r="1.3" fill="currentColor" stroke="none"></circle>
+        </svg>
+      </div>
+      <h2 id="lock-title">解锁 LanDrop 纯享版</h2>
+      <p class="lock-desc" id="lock-desc">请输入主密码解锁本机工作台。</p>
+      <form id="lock-setup-form" class="lock-form hidden" autocomplete="off">
+        <div class="pro-form">
+          <label class="set-label" for="lock-new-pwd">设置主密码（至少 8 位，建议字母 + 数字 + 符号）</label>
+          <input class="pro-input" type="password" id="lock-new-pwd" maxlength="128" autocomplete="new-password">
+          <label class="set-label" for="lock-new-pwd2">再次输入主密码</label>
+          <input class="pro-input" type="password" id="lock-new-pwd2" maxlength="128" autocomplete="new-password">
+        </div>
+        <div class="auth-error hidden" id="lock-setup-error"></div>
+        <button type="submit" class="primary-btn" id="lock-setup-btn">设置并进入</button>
+        <p class="lock-hint">主密码经 PBKDF2（120,000 次）派生后仅在本机保存校验值，不存明文、不上传、无法找回。</p>
+      </form>
+      <form id="lock-login-form" class="lock-form hidden" autocomplete="off">
+        <div class="pro-form">
+          <label class="set-label" for="lock-pwd">主密码</label>
+          <input class="pro-input" type="password" id="lock-pwd" maxlength="128" autocomplete="current-password">
+        </div>
+        <div class="auth-error hidden" id="lock-login-error"></div>
+        <button type="submit" class="primary-btn" id="lock-login-btn">解锁</button>
+        <p class="lock-hint">闲置超时将自动锁定；连续输错会临时锁定，请稍候再试。</p>
+      </form>
+      <div class="lock-foot">
+        <span class="mono lock-fp" id="lock-fingerprint"></span>
+        <button type="button" class="mini-btn" id="lock-exit-btn">退出程序</button>
+      </div>
     </div>
   </div>
 

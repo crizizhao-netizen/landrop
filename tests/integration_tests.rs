@@ -81,6 +81,8 @@ impl Node {
             clipboard,
             events,
             live,
+            plane: None,
+            guard: None,
         });
         let shutdown = Arc::new(AtomicBool::new(false));
         let st = Arc::clone(&state);

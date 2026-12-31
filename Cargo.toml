@@ -1,9 +1,14 @@
 [package]
 name = "landrop"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 description = "Zero-login LAN clipboard sync and file transfer tool with embedded Web UI"
 license = "MIT"
+
+[features]
+# 纯享版（仅桌面端、强制登录、设备配对、端到端加密）专用模块与二进制；
+# 默认不启用，保证简洁版产物体积与行为完全不变。
+private = []
 
 [[bin]]
 name = "landrop"
@@ -13,6 +18,17 @@ path = "src/main.rs"
 [[bin]]
 name = "landropw"
 path = "src/bin/landropw.rs"
+
+# 纯享版可执行文件（需要 --features private）
+[[bin]]
+name = "landrop-pro"
+path = "src/bin/landrop_pro.rs"
+required-features = ["private"]
+
+[[bin]]
+name = "landropw-pro"
+path = "src/bin/landropw_pro.rs"
+required-features = ["private"]
 
 [profile.release]
 opt-level = "s"
