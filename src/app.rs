@@ -260,20 +260,24 @@ fn run_with_tray(gui_default_tray: bool) -> Result<(), String> {
         events: Arc::clone(&events),
     });
 
-    // 3. 启动 UDP 发现（失败降级为手动节点模式）
+    // 3. 启动 UDP 发现（默认关闭：隐私模式不广播、不监听，仅手动添加设备；--discover 可显式启用）
     let mut discovery_handles = Vec::new();
-    let events_for_peers = Arc::clone(&events);
-    let on_peers_change = Arc::new(move |peers: Vec<PeerInfo>| {
-        let items: Vec<String> = peers.iter().map(|p| p.to_json()).collect();
-        events_for_peers.publish(SseEvent::new("peers", format!("[{}]", items.join(","))));
-    });
-    match discovery.start(Arc::clone(&shutdown), on_peers_change) {
-        Ok(handles) => discovery_handles = handles,
-        Err(e) => {
-            emit_err(&format!(
-                "[landrop] 警告: UDP 自动发现不可用（已降级为手动添加节点）: {e}\n"
-            ));
+    if cfg.discovery {
+        let events_for_peers = Arc::clone(&events);
+        let on_peers_change = Arc::new(move |peers: Vec<PeerInfo>| {
+            let items: Vec<String> = peers.iter().map(|p| p.to_json()).collect();
+            events_for_peers.publish(SseEvent::new("peers", format!("[{}]", items.join(","))));
+        });
+        match discovery.start(Arc::clone(&shutdown), on_peers_change) {
+            Ok(handles) => discovery_handles = handles,
+            Err(e) => {
+                emit_err(&format!(
+                    "[landrop] 警告: UDP 自动发现不可用（已降级为手动添加节点）: {e}\n"
+                ));
+            }
         }
+    } else {
+        log_line("UDP 自动发现已关闭（隐私模式：不广播、不监听）");
     }
 
     // 4. 启动 HTTP/SSE 服务线程
@@ -313,7 +317,12 @@ fn run_with_tray(gui_default_tray: bool) -> Result<(), String> {
     };
     let tray_active = tray_handle.is_some();
 
-    emit(&banner_text(&cfg, discovery_handles.len() == 2, tray_active));
+    emit(&banner_text(
+        &cfg,
+        cfg.discovery,
+        discovery_handles.len() == 2,
+        tray_active,
+    ));
 
     // 5.2 自动打开桌面聊天窗口（独立应用窗口，无地址栏；--no-window 可关闭）
     if cfg.open_window {
@@ -391,6 +400,7 @@ fn spawn_clipboard_watcher(
                 }
                 let from_id = state.config.device_id.clone();
                 let from_name = state.config.device_name.clone();
+                let sender_port = state.config.http_port;
                 let token = if state.config.requires_auth() {
                     Some(state.config.pin.clone())
                 } else {
@@ -408,6 +418,8 @@ fn spawn_clipboard_watcher(
                             &from_name,
                             &hash,
                             token.as_deref(),
+                            sender_port,
+                            false, // 自动同步：对方未开启自动同步时会直接忽略
                         );
                     }
                 });
@@ -532,7 +544,7 @@ fn is_landrop_health_body(raw: &str) -> bool {
     raw.contains("\"ok\":true") && raw.contains("\"proto\":\"landrop/")
 }
 
-fn banner_text(cfg: &AppConfig, discovery_ok: bool, tray_active: bool) -> String {
+fn banner_text(cfg: &AppConfig, discovery_enabled: bool, discovery_ok: bool, tray_active: bool) -> String {
     let addrs = local_ipv4_addrs();
     let mut out = String::new();
     out.push_str("\n============================================================\n");
@@ -567,17 +579,19 @@ fn banner_text(cfg: &AppConfig, discovery_ok: bool, tray_active: bool) -> String
     out.push_str(&format!(
         "  剪贴板同步 : {}\n",
         if cfg.auto_clipboard_sync {
-            "开启（本机复制后自动推送到在线设备）"
+            "开启（本机复制会自动推送给已连接设备，并自动写入对方剪贴板）"
         } else {
-            "关闭（可在页面手动点击推送）"
+            "关闭（默认：不读取本机剪贴板、不自动写入剪贴板；可在页面手动点击推送）"
         }
     ));
     out.push_str(&format!(
         "  自动发现   : {}\n",
-        if discovery_ok {
-            "UDP 广播已启用"
+        if !discovery_enabled {
+            "已关闭（隐私模式：不广播本机信息、不监听；请在窗口右上角 + 手动添加对方 IP:端口）"
+        } else if discovery_ok {
+            "UDP 广播已启用（--discover）"
         } else {
-            "不可用（请在工作台“手动添加设备”"
+            "已启用但启动失败（请手动添加对方 IP:端口）"
         }
     ));
     out.push_str(&format!("  接收目录   : {}\n", cfg.download_dir.display()));
@@ -641,14 +655,20 @@ mod tests {
     #[test]
     fn banner_mentions_window_and_stop_hints() {
         let cfg = AppConfig::default();
-        let text = banner_text(&cfg, true, false);
+        let text = banner_text(&cfg, cfg.discovery, true, false);
         assert!(text.contains("设备名称"));
         assert!(text.contains("已自动打开桌面聊天窗口"));
         assert!(text.contains("退出"));
+        assert!(text.contains("隐私模式"));
+        assert!(text.contains("剪贴板同步 : 关闭"));
         assert!(!text.contains("系统托盘"));
 
-        let with_tray = banner_text(&cfg, true, true);
+        let with_tray = banner_text(&cfg, cfg.discovery, true, true);
         assert!(with_tray.contains("系统托盘"));
+
+        let discover = AppConfig { discovery: true, ..AppConfig::default() };
+        let text2 = banner_text(&discover, discover.discovery, true, false);
+        assert!(text2.contains("UDP 广播已启用"));
     }
 
     #[test]

@@ -407,10 +407,13 @@
     if (isGroupConv(active)) {
       var peers = Array.from(state.peers.values());
       var online = peers.filter(function (p) { return p.online; }).length;
+      var discoveryOn = !!(state.health && state.health.discovery);
       dom.chatTitle.textContent = '局域网群聊';
       dom.chatSubtitle.textContent = peers.length
-        ? (online + ' 台设备在线 · 共 ' + peers.length + ' 台已发现 · 广播给所有在线设备')
-        : '等待发现局域网设备…（广播被拦截时可点右上角手动添加）';
+        ? (online + ' 台设备在线 · 共 ' + peers.length + ' 台已连接 · 发送给全部已连接设备')
+        : (discoveryOn
+            ? '等待发现局域网设备…（可点右上角 + 手动添加）'
+            : '隐私模式：不广播、不自动发现；点右上角 + 手动添加对方 IP 与端口');
       dom.chatAvatar.textContent = '群';
       dom.chatAvatar.style.background = GROUP_GRADIENT;
       dom.messageInput.placeholder = '发消息到 局域网群聊…';
@@ -494,7 +497,12 @@
     });
 
     if (!peers.length) {
-      html += '<div class="conv-empty">还没有发现其它设备。<br>请确认对方已启动 LanDrop 且在同一局域网；<br>若广播被防火墙拦截，点右上角 <b>+</b> 手动添加 IP。</div>';
+      var discoveryOn = !!(state.health && state.health.discovery);
+      html += '<div class="conv-empty">还没有连接其它设备。<br>'
+        + (discoveryOn
+            ? '请确认对方已启动 LanDrop 且在同一局域网；<br>若广播被拦截，点右上角 <b>+</b> 手动添加 IP。'
+            : '默认不广播、不自动发现（隐私模式）。<br>请把对方窗口左上角显示的 IP:端口，<br>点右上角 <b>+</b> 手动添加。')
+        + '</div>';
     }
     dom.convList.innerHTML = html;
   }
@@ -712,12 +720,16 @@
       renderConvList();
       var n = (data && Number(data.queued_peers)) || 0;
       if (isGroupConv(toId)) {
-        showToast(n > 0 ? ('已发送，正在推送到 ' + n + ' 台在线设备') : '已记入群聊（当前没有其它在线设备）', 'success', 2000);
+        showToast(n > 0 ? ('已发送，正在推送到 ' + n + ' 台已连接设备') : '已记入群聊（当前没有其它已连接设备）', 'success', 2000);
+      } else if (n > 0) {
+        if (data && Number(data.delivered) > 0) {
+          showToast('已送达 ' + convTitle(toId), 'success', 1800);
+        } else {
+          // 服务端同步投递失败：明确告知未送达，不再假装「已发送」
+          showToast('未送达 ' + convTitle(toId) + '：对方可能未启动 LanDrop、IP/端口变了或被防火墙拦截', 'error', 4600);
+        }
       } else {
-        var p = state.peers.get(toId);
-        if (n > 0) showToast('已发送给 ' + convTitle(toId), 'success', 1800);
-        else showToast('已记录（' + convTitle(toId) + ' 当前离线，对方上线前无法送达）', 'info', 2600);
-        void p;
+        showToast('已记录（' + convTitle(toId) + ' 当前离线，对方上线前无法送达）', 'info', 2600);
       }
     }).catch(function (err) {
       handleErr(err);
@@ -1148,7 +1160,7 @@
     var lanUrl = health.lan_url || '';
     if (lanUrl) {
       dom.lanUrlText.textContent = lanUrl.replace(/^https?:\/\//, '');
-      dom.lanUrlChip.title = '点击复制局域网访问地址：' + lanUrl;
+      dom.lanUrlChip.title = '点击复制本机地址并告诉对方（隐私模式下对方需手动添加此地址）：' + lanUrl;
     } else {
       dom.lanUrlText.textContent = '127.0.0.1:' + (health.http_port || '');
       dom.lanUrlChip.title = '未探测到局域网地址，点击复制本机地址';

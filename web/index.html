@@ -60,21 +60,21 @@
           <button type="button" class="mini-btn" id="cancel-manual-peer-btn">取消</button>
           <button type="submit" class="mini-btn primary" id="submit-manual-peer-btn">连接</button>
         </div>
-        <p class="peer-form-tip">广播被拦截或跨网段时使用；对方需已启动 LanDrop。</p>
+        <p class="peer-form-tip">隐私模式默认不广播：请填写对方窗口左上角显示的 IP 与端口；对方需已启动 LanDrop。</p>
       </form>
 
       <div class="conv-list" id="conv-list" role="listbox" aria-label="会话列表"></div>
 
       <div class="side-foot">
         <div class="foot-row">
-          <label class="switch" title="开启后，本机复制文字会自动同步到局域网在线设备">
+          <label class="switch" title="默认关闭：不读取本机剪贴板、也不自动写入剪贴板。开启后才会自动同步；下方「推送」按钮可随时手动发送本机剪贴板">
             <input type="checkbox" id="clipboard-toggle">
             <span class="track" aria-hidden="true"><span class="thumb"></span></span>
             <span class="switch-text">自动同步剪贴板</span>
           </label>
-          <button type="button" class="mini-btn" id="push-clipboard-btn" title="把本机剪贴板推送到当前会话">推送</button>
+          <button type="button" class="mini-btn" id="push-clipboard-btn" title="把本机剪贴板推送到当前会话（仅手动触发，不会自动发送）">推送</button>
         </div>
-        <div class="foot-hint">支持拖拽文件到聊天区发送 · 纯局域网运行</div>
+        <div class="foot-hint">隐私模式：不广播设备 · 默认不自动同步剪贴板 · 仅手动添加设备</div>
       </div>
     </aside>
 

@@ -194,6 +194,23 @@ fn link_peer(node: &Node, peer: &Node) -> String {
         .to_string()
 }
 
+fn recv_event(
+    rx: &std::sync::mpsc::Receiver<landrop::protocol::SseEvent>,
+    name: &str,
+    timeout: Duration,
+) -> landrop::protocol::SseEvent {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        let ev = rx
+            .recv_timeout(left)
+            .unwrap_or_else(|_| panic!("timed out waiting for SSE event `{name}`"));
+        if ev.event == name {
+            return ev;
+        }
+    }
+}
+
 fn wait_until(timeout: Duration, mut cond: impl FnMut() -> bool) -> bool {
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
@@ -233,11 +250,8 @@ fn text_message_broadcast_reaches_peer_storage_and_sse() {
     // 发送端本地也应立即入历史
     assert!(resp.text().contains("queued_peers"));
 
-    // B 端应通过 SSE 实时收到 message 事件
-    let ev = rx_b
-        .recv_timeout(Duration::from_secs(5))
-        .expect("peer B did not receive SSE message event");
-    assert_eq!(ev.event, "message");
+    // B 端应通过 SSE 实时收到 message 事件（此前可能先收到 sender 的 peer_update，跳过即可）
+    let ev = recv_event(&rx_b, "message", Duration::from_secs(5));
     assert!(ev.data.contains(content), "unexpected sse payload: {}", ev.data);
 
     // B 端历史记录与 SHA-256 校验
@@ -324,15 +338,19 @@ fn clipboard_push_applies_on_remote_and_never_loops_back() {
     assert_eq!(a_clip.content, clip_text);
 
     // B 的 SSE 应收到事件（message / clipboard 至少之一）
-    let ev = rx_b
-        .recv_timeout(Duration::from_secs(5))
-        .expect("B did not receive SSE event for clipboard");
-    assert!(
-        ev.event == "message" || ev.event == "clipboard",
-        "unexpected event: {}",
-        ev.event
-    );
-    assert!(ev.data.contains(clip_text));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut got_clip_event = false;
+    while Instant::now() < deadline {
+        let ev = match rx_b.recv_timeout(Duration::from_millis(300)) {
+            Ok(e) => e,
+            Err(_) => continue,
+        };
+        if (ev.event == "message" || ev.event == "clipboard") && ev.data.contains(clip_text) {
+            got_clip_event = true;
+            break;
+        }
+    }
+    assert!(got_clip_event, "B did not receive SSE event for clipboard");
 }
 
 #[test]
@@ -405,8 +423,7 @@ fn file_upload_streams_content_sanitizes_name_and_verifies_sha256() {
     assert_eq!(json.get("direction").unwrap().as_str().unwrap(), "incoming");
 
     // SSE file_ready
-    let ev = rx.recv_timeout(Duration::from_secs(2)).unwrap();
-    assert_eq!(ev.event, "file_ready");
+    let ev = recv_event(&rx, "file_ready", Duration::from_secs(2));
     assert!(ev.data.contains("季度报告 2026.txt"));
 
     // 同名文件再次上传自动编号，不覆盖已有文件
@@ -819,6 +836,7 @@ fn health_endpoint_exposes_identity_and_lan_info() {
     assert_eq!(json.get("http_port").unwrap().as_u16(), Some(a.port));
     assert_eq!(json.get("auth_required").unwrap().as_bool(), Some(false));
     assert_eq!(json.get("auto_clipboard_sync").unwrap().as_bool(), Some(true));
+    assert_eq!(json.get("discovery").unwrap().as_bool(), Some(false));
     assert_eq!(json.get("room_code").unwrap().as_str(), Some("default"));
     // lan_urls 字段存在（即使无局域网网卡也应为数组/null）
     assert!(resp.text().contains("\"lan_urls\":"));
@@ -881,6 +899,94 @@ fn manual_peer_registration_probes_health_and_rejects_bad_input() {
     // 缺少 ip → 400
     let bad2 = post_json(a.port, "/api/peers/manual", r#"{"http_port":18080}"#);
     assert_eq!(bad2.status, 400);
+}
+
+// ===================== 6.1 隐私默认值、手动连接与单向送达 =====================
+
+#[test]
+fn privacy_defaults_disable_discovery_and_clipboard_sync() {
+    let cfg = AppConfig::default();
+    assert!(!cfg.discovery, "默认应关闭 UDP 广播发现（隐私模式）");
+    assert!(!cfg.auto_clipboard_sync, "默认应关闭自动剪贴板同步");
+}
+
+#[test]
+fn manual_peer_rejects_unreachable_endpoint() {
+    let a = Node::start("a", |_| {});
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let dead_port = l.local_addr().unwrap().port();
+    drop(l);
+    let body = format!(r#"{{"ip":"127.0.0.1","http_port":{dead_port}}}"#);
+    let resp = post_json(a.port, "/api/peers/manual", &body);
+    assert_eq!(resp.status, 400, "{}", resp.text());
+    assert!(resp.text().contains("无法连接"), "{}", resp.text());
+    assert!(a.state.discovery.list_peers().is_empty(), "不可达节点不应被登记为在线");
+}
+
+#[test]
+fn one_sided_manual_add_delivers_and_sender_appears_on_receiver() {
+    let a = Node::start("a", |_| {});
+    let b = Node::start("b", |_| {});
+    // 只有 A 手动添加 B；B 没有添加 A —— 模拟「单向手动添加 / 对方搜不到我」
+    let b_id = link_peer(&a, &b);
+    let rx_b = b.state.events.subscribe();
+    let direct = format!(r#"{{"content":"one-sided-hello","to_id":"{b_id}"}}"#);
+    let resp = post_json(a.port, "/api/messages", &direct);
+    assert_eq!(resp.status, 200, "{}", resp.text());
+    assert!(
+        resp.text().contains("\"delivered\":1"),
+        "私聊应同步确认送达: {}",
+        resp.text()
+    );
+
+    let ev = recv_event(&rx_b, "message", Duration::from_secs(5));
+    assert!(ev.data.contains("one-sided-hello"));
+
+    // B 自动登记发送方 A（含真实端口），会话可见，且可直接回复
+    let peers = b.state.discovery.list_peers();
+    let pa = peers
+        .iter()
+        .find(|p| p.device_id == a.device_id())
+        .expect("接收端应自动登记发送方，否则消息在界面上不可见");
+    assert_eq!(pa.http_port, a.port);
+    assert_eq!(pa.name, a.state.config.device_name);
+
+    let reply = format!(r#"{{"content":"reply-ok","to_id":"{}"}}"#, a.device_id());
+    let r2 = post_json(b.port, "/api/messages", &reply);
+    assert_eq!(r2.status, 200, "{}", r2.text());
+    assert!(r2.text().contains("\"delivered\":1"), "{}", r2.text());
+}
+
+#[test]
+fn auto_clipboard_from_peer_is_ignored_when_receiver_sync_disabled() {
+    let a = Node::start("a", |_| {});
+    let b = Node::start("b", |c| c.auto_clipboard_sync = false);
+    link_peer(&a, &b);
+    let peer_b = a.state.discovery.find_peer(&b.device_id()).unwrap();
+
+    // 对方自动同步推来的剪贴板：B 未开启自动同步 → 直接忽略，不入历史、不写剪贴板
+    let auto_hash = sha256_hex(b"auto-clip");
+    transfer::push_clipboard_to_peer(
+        &peer_b, "auto-clip", "node-x", "X", &auto_hash, None, 18080, false,
+    )
+    .unwrap();
+    assert!(
+        b.state.storage.list_messages().is_empty(),
+        "未开启自动同步时不应接收对方的自动剪贴板广播"
+    );
+    assert_eq!(b.mock.current_text(), None);
+
+    // 对方手动点击「推送」：作为普通消息接收展示，但依然不改写本机剪贴板
+    let manual_hash = sha256_hex(b"manual-clip");
+    transfer::push_clipboard_to_peer(
+        &peer_b, "manual-clip", "node-x", "X", &manual_hash, None, 18080, true,
+    )
+    .unwrap();
+    let msgs = b.state.storage.list_messages();
+    assert_eq!(msgs.len(), 1);
+    assert_eq!(msgs[0].content, "manual-clip");
+    assert_eq!(msgs[0].kind, "clipboard");
+    assert_eq!(b.mock.current_text(), None);
 }
 
 // ===================== 7. 请求格式错误处理 =====================

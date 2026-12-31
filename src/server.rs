@@ -505,7 +505,7 @@ fn handle_connection(state: Arc<AppState>, stream: TcpStream) {
                 .map(|ip| format!("\"http://{ip}:{}\"", state.config.http_port))
                 .unwrap_or_else(|| "null".to_string());
             let body = format!(
-                "{{\"ok\":true,\"proto\":{},\"version\":{},\"device_id\":{},\"device_name\":{},\"http_port\":{},\"discovery_port\":{},\"room_code\":{},\"auth_required\":{},\"auto_clipboard_sync\":{},\"lan_url\":{},\"lan_urls\":[{}]}}",
+                "{{\"ok\":true,\"proto\":{},\"version\":{},\"device_id\":{},\"device_name\":{},\"http_port\":{},\"discovery_port\":{},\"room_code\":{},\"auth_required\":{},\"auto_clipboard_sync\":{},\"discovery\":{},\"lan_url\":{},\"lan_urls\":[{}]}}",
                 json_escape(PROTO_VERSION),
                 json_escape(APP_VERSION),
                 json_escape(&state.config.device_id),
@@ -515,6 +515,7 @@ fn handle_connection(state: Arc<AppState>, stream: TcpStream) {
                 json_escape(&state.config.room_code),
                 state.config.requires_auth(),
                 state.clipboard.is_enabled(),
+                state.config.discovery,
                 lan_url,
                 lan_urls.join(","),
             );
@@ -624,17 +625,24 @@ fn handle_add_manual_peer(
         .filter(|s| !s.is_empty())
         .map(|s| s.to_string());
 
-    // 探测对端 /api/health：拿到真实 device_id 与显示名后登记，
-    // 这样手动添加（UDP 广播被拦截）时，消息/文件的 from_id、to_id 也能与本机会话 ID 对齐。
-    let probe = transfer::probe_peer_health(ip, port).ok();
-    let probed_id = probe
-        .as_ref()
-        .map(|p| p.device_id.clone())
-        .filter(|s| !s.trim().is_empty());
-    let probed_name = probe
-        .as_ref()
-        .map(|p| p.name.clone())
-        .filter(|s| !s.is_empty() && s != "unknown");
+    // 探测对端 /api/health：拿到真实 device_id 与显示名后登记；
+    // 探测失败说明对方未启动、IP/端口不对或被防火墙拦截 —— 直接报错，而不是登记一个假「在线」节点，
+    // 避免界面显示「已连接」但消息永远发不出去。
+    let probe = match transfer::probe_peer_health(ip, port) {
+        Ok(p) => p,
+        Err(e) => {
+            let _ = write_error(
+                reader.get_mut(),
+                "400 Bad Request",
+                &format!(
+                    "无法连接到 {ip}:{port}（请确认对方已启动 LanDrop、IP 与端口正确、防火墙允许入站 TCP）：{e}"
+                ),
+            );
+            return;
+        }
+    };
+    let probed_id = Some(probe.device_id.clone()).filter(|s| !s.trim().is_empty());
+    let probed_name = Some(probe.name.clone()).filter(|s| !s.is_empty() && s != "unknown");
     let final_name = user_name.or(probed_name);
 
     match state
@@ -734,20 +742,50 @@ fn handle_post_message(
 
     let targets = resolve_target_peers(state, &to_id);
     let target_count = targets.len();
-    if !targets.is_empty() {
+    let is_direct = !(to_id == "all" || to_id.is_empty());
+    let mut delivered = 0usize;
+    let mut delivery_error: Option<String> = None;
+    if is_direct {
+        // 私聊：同步投递并如实返回结果，界面才能明确提示「对方未收到」而不是假装已发送
+        let token = auth_token(&state.config).map(|s| s.to_string());
+        for peer in &targets {
+            match transfer::push_message_to_peer(
+                peer,
+                &msg,
+                token.as_deref(),
+                state.config.http_port,
+            ) {
+                Ok(()) => delivered += 1,
+                Err(e) => delivery_error = Some(e),
+            }
+        }
+    } else if !targets.is_empty() {
+        // 群聊/全部设备：异步推送，不阻塞页面
         let msg_for_push = msg.clone();
         let token = auth_token(&state.config).map(|s| s.to_string());
+        let sender_port = state.config.http_port;
         thread::spawn(move || {
             for peer in targets {
-                let _ = transfer::push_message_to_peer(&peer, &msg_for_push, token.as_deref());
+                let _ = transfer::push_message_to_peer(
+                    &peer,
+                    &msg_for_push,
+                    token.as_deref(),
+                    sender_port,
+                );
             }
         });
     }
 
+    let err_json = delivery_error
+        .as_deref()
+        .map(json_escape)
+        .unwrap_or_else(|| "null".to_string());
     let resp = format!(
-        "{{\"ok\":true,\"message\":{},\"queued_peers\":{}}}",
+        "{{\"ok\":true,\"message\":{},\"queued_peers\":{},\"delivered\":{},\"delivery_error\":{}}}",
         msg.to_json(),
-        target_count
+        target_count,
+        delivered,
+        err_json
     );
     let _ = write_json(reader.get_mut(), "200 OK", &resp);
 }
@@ -815,6 +853,20 @@ fn handle_ingest_message(
         Some("clipboard") => "clipboard".to_string(),
         _ => "text".to_string(),
     };
+    let manual_clipboard = req
+        .header("x-landrop-clipboard-manual")
+        .map(|v| v.trim() == "1")
+        .unwrap_or(false);
+    // 本机未开启自动剪贴板同步时，忽略其它设备「自动」广播过来的剪贴板内容：
+    // 不入历史、不弹消息、不写剪贴板；只有对方在页面上明确点击「推送」的才作为消息接收。
+    if kind == "clipboard" && !state.clipboard.is_enabled() && !manual_clipboard {
+        let _ = write_json(
+            reader.get_mut(),
+            "200 OK",
+            "{\"ok\":true,\"ignored\":\"clipboard_disabled\"}",
+        );
+        return;
+    }
     let sha256 = json
         .get("sha256")
         .and_then(|v| v.as_str())
@@ -844,6 +896,25 @@ fn handle_ingest_message(
         ts,
     };
 
+    // 单向手动添加 / 对方不在本机设备列表时：按消息来源地址自动登记发送方，
+    // 否则对端发来的私聊消息会因为没有会话条目而在界面上「消失」。
+    let from_ip = reader
+        .get_ref()
+        .peer_addr()
+        .map(|a| a.ip().to_string())
+        .unwrap_or_default();
+    let sender_port = json
+        .get("sender_port")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0) as u16;
+    register_inbound_peer(
+        state,
+        &msg.from_id,
+        &msg.from_name,
+        &from_ip,
+        sender_port,
+    );
+
     state.storage.add_message(msg.clone());
     state.events.publish(SseEvent::new("message", msg.to_json()));
     if kind == "clipboard" {
@@ -855,6 +926,49 @@ fn handle_ingest_message(
 
     let resp = format!("{{\"ok\":true,\"deduped\":false,\"message\":{}}}", msg.to_json());
     let _ = write_json(reader.get_mut(), "200 OK", &resp);
+}
+
+/// 收到未知设备发来的消息 / 文件时，按来源 IP（及对端自报的端口）把它登记进设备表，
+/// 使接收端立刻出现对应会话并能直接回复。仅新增，不覆盖已有节点（避免把广播发现的节点标成手动）。
+fn register_inbound_peer(
+    state: &AppState,
+    from_id: &str,
+    from_name: &str,
+    ip: &str,
+    sender_port: u16,
+) {
+    let from_id = from_id.trim();
+    if from_id.is_empty()
+        || from_id == "unknown"
+        || from_id == state.config.device_id
+        || ip.trim().is_empty()
+    {
+        return;
+    }
+    if state.discovery.find_peer(from_id).is_some() {
+        return;
+    }
+    let port = if sender_port == 0 {
+        state.config.http_port
+    } else {
+        sender_port
+    };
+    let name = {
+        let n = from_name.trim();
+        if n.is_empty() {
+            None
+        } else {
+            Some(n.to_string())
+        }
+    };
+    if let Ok(peer) = state
+        .discovery
+        .add_manual_peer_with_id(ip, port, name, Some(from_id))
+    {
+        state
+            .events
+            .publish(SseEvent::new("peer_update", peer.to_json()));
+    }
 }
 
 fn handle_clipboard_push(
@@ -936,6 +1050,7 @@ fn handle_clipboard_push(
         let from_id = state.config.device_id.clone();
         let from_name = state.config.device_name.clone();
         let token = auth_token(&state.config).map(|s| s.to_string());
+        let sender_port = state.config.http_port;
         thread::spawn(move || {
             for peer in targets {
                 let _ = transfer::push_clipboard_to_peer(
@@ -945,6 +1060,8 @@ fn handle_clipboard_push(
                     &from_name,
                     &sha256,
                     token.as_deref(),
+                    sender_port,
+                    true, // 用户手动点击「推送」
                 );
             }
         });
@@ -1062,6 +1179,23 @@ fn handle_file_upload(
         }
     };
 
+    // 若对方是首次联系我们（例如只在本机手动添加了对方），自动把发送方登记为设备，
+    // 否则文件会因为会话不存在而看不到。
+    {
+        let peer_ip = reader
+            .get_ref()
+            .peer_addr()
+            .map(|a| a.ip().to_string())
+            .unwrap_or_default();
+        let sender_port = req
+            .header("x-landrop-sender-port")
+            .and_then(|s| s.trim().parse::<u16>().ok())
+            .unwrap_or(0);
+        if is_relay || from_id != state.config.device_id {
+            register_inbound_peer(state, &from_id, &from_name, &peer_ip, sender_port);
+        }
+    }
+
     let mut body_reader = (&mut *reader).take(content_length);
     let meta = match state.storage.save_stream(
         &original_name,
@@ -1096,6 +1230,7 @@ fn handle_file_upload(
                         None
                     };
                     let token = auth_token(&state.config).map(|s| s.to_string());
+                    let sender_port = state.config.http_port;
                     thread::spawn(move || {
                         for peer in targets {
                             let _ = transfer::push_file_to_peer(
@@ -1107,6 +1242,7 @@ fn handle_file_upload(
                                 &saved_meta.sha256,
                                 token.as_deref(),
                                 private_to.as_deref(),
+                                sender_port,
                             );
                         }
                     });

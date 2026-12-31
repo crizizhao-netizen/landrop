@@ -30,12 +30,35 @@ pub fn percent_encode(input: &str) -> String {
 }
 
 /// 向对端 `POST /api/messages/ingest` 推送文本或剪贴板消息。
+///
+/// `sender_port` 为本机 HTTP 端口，随消息告诉对端：对端会自动把发送方登记为会话，
+/// 避免「手动添加单向连接后，对方收到消息却因为不认识发送方而不显示」。
 pub fn push_message_to_peer(
     peer: &PeerInfo,
     msg: &TextMessage,
     token: Option<&str>,
+    sender_port: u16,
 ) -> Result<(), String> {
-    let body = msg.to_json();
+    push_message_with_options(peer, msg, token, sender_port, false)
+}
+
+fn push_message_with_options(
+    peer: &PeerInfo,
+    msg: &TextMessage,
+    token: Option<&str>,
+    sender_port: u16,
+    manual_clipboard: bool,
+) -> Result<(), String> {
+    let raw = msg.to_json();
+    let body = if sender_port > 0 {
+        let trimmed = raw.trim_end();
+        match trimmed.strip_suffix('}') {
+            Some(head) => format!("{head},\"sender_port\":{sender_port}}}"),
+            None => raw,
+        }
+    } else {
+        raw
+    };
     let mut stream = connect_with_timeout(&peer.ip, peer.http_port, IO_TIMEOUT)?;
 
     let mut req = format!(
@@ -47,6 +70,10 @@ pub fn push_message_to_peer(
         peer.endpoint(),
         body.len()
     );
+    if manual_clipboard {
+        // 手动点击「推送」：即使对方关闭了自动剪贴板同步，也作为普通消息接收并展示
+        req.push_str("X-LanDrop-Clipboard-Manual: 1\r\n");
+    }
     if let Some(tok) = token {
         if !tok.is_empty() {
             req.push_str(&format!("X-LanDrop-Token: {tok}\r\n"));
@@ -69,7 +96,8 @@ pub fn push_message_to_peer(
     }
 }
 
-/// 向对端推送剪贴板同步内容（复用 `push_message_to_peer`，`kind = "clipboard"`）。
+/// 向对端推送剪贴板内容（复用 `push_message_to_peer`，`kind = "clipboard"`）。
+/// `manual = true` 表示用户在本机手动点击「推送」；`false` 表示自动同步。
 pub fn push_clipboard_to_peer(
     peer: &PeerInfo,
     content: &str,
@@ -77,6 +105,8 @@ pub fn push_clipboard_to_peer(
     from_name: &str,
     sha256: &str,
     token: Option<&str>,
+    sender_port: u16,
+    manual: bool,
 ) -> Result<(), String> {
     let msg = TextMessage {
         id: generate_id("clip"),
@@ -88,7 +118,7 @@ pub fn push_clipboard_to_peer(
         sha256: sha256.to_string(),
         ts: now_secs(),
     };
-    push_message_to_peer(peer, &msg, token)
+    push_message_with_options(peer, &msg, token, sender_port, manual)
 }
 
 /// 以 64 KB 分块流式上传文件到对端 `POST /api/files/upload`，返回响应体文本。
@@ -101,6 +131,7 @@ pub fn push_file_to_peer(
     sha256: &str,
     token: Option<&str>,
     private_to: Option<&str>,
+    sender_port: u16,
 ) -> Result<String, String> {
     let mut file = File::open(file_path)
         .map_err(|e| format!("failed to open file {}: {e}", file_path.display()))?;
@@ -120,6 +151,7 @@ pub fn push_file_to_peer(
          X-From-Id: {}\r\n\
          X-From-Name: {}\r\n\
          X-Sha256: {sha256}\r\n\
+         X-LanDrop-Sender-Port: {sender_port}\r\n\
          X-LanDrop-Relay: 1\r\n\
          Connection: close\r\n",
         peer.endpoint(),
@@ -452,15 +484,19 @@ mod tests {
             sha256: "abc123".to_string(),
             ts: 1700000000,
         };
-        push_message_to_peer(&peer, &msg, Some("secret-tok")).unwrap();
-        push_clipboard_to_peer(&peer, "clip body", "node_a", "Alice", "def456", None).unwrap();
+        push_message_to_peer(&peer, &msg, Some("secret-tok"), 18080).unwrap();
+        push_clipboard_to_peer(&peer, "clip body", "node_a", "Alice", "def456", None, 18080, true)
+            .unwrap();
 
         let reqs = handle.join().unwrap();
         assert!(reqs[0].starts_with("POST /api/messages/ingest HTTP/1.1\r\n"));
         assert!(reqs[0].contains("X-LanDrop-Token: secret-tok\r\n"));
         assert!(reqs[0].contains("\"content\":\"hello 你好\""));
+        assert!(reqs[0].contains("\"sender_port\":18080"));
+        assert!(!reqs[0].contains("X-LanDrop-Clipboard-Manual"));
         assert!(reqs[1].contains("\"kind\":\"clipboard\""));
         assert!(reqs[1].contains("\"content\":\"clip body\""));
+        assert!(reqs[1].contains("X-LanDrop-Clipboard-Manual: 1\r\n"));
     }
 
     #[test]
@@ -509,6 +545,7 @@ mod tests {
             "sha256deadbeef",
             Some("tok-99"),
             Some("node_peer_1"),
+            18080,
         )
         .unwrap();
         let _ = std::fs::remove_file(&temp_path);
@@ -521,6 +558,7 @@ mod tests {
         assert!(headers.contains("X-From-Id: node_a\r\n"));
         assert!(headers.contains("X-From-Name: Alice%20%E7%94%B5%E8%84%91\r\n"));
         assert!(headers.contains("X-Sha256: sha256deadbeef\r\n"));
+        assert!(headers.contains("X-LanDrop-Sender-Port: 18080\r\n"));
         assert!(headers.contains("X-LanDrop-Relay: 1\r\n"));
         assert!(headers.contains("X-Private-To: node_peer_1\r\n"));
         // 令牌行位于最后一个头部字段，其后的 CRLF 属于头部终止符，故按行整行比对

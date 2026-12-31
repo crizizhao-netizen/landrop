@@ -39,6 +39,8 @@ pub struct AppConfig {
     pub security_mode: SecurityMode,
     pub pin: String,
     pub auto_clipboard_sync: bool,
+    /// 是否启用 UDP 局域网自动发现（广播 + 监听）。默认关闭：不向局域网广播本机信息，仅手动添加设备。
+    pub discovery: bool,
     pub max_clipboard_bytes: usize,
     pub max_file_bytes: u64,
     pub max_messages: usize,
@@ -63,7 +65,8 @@ impl Default for AppConfig {
             room_code: "default".to_string(),
             security_mode: SecurityMode::Open,
             pin: generate_pin(),
-            auto_clipboard_sync: true,
+            auto_clipboard_sync: false,
+            discovery: false,
             max_clipboard_bytes: 1024 * 1024, // 1 MiB
             max_file_bytes: 2 * 1024 * 1024 * 1024, // 2 GiB
             max_messages: 200,
@@ -162,6 +165,12 @@ impl AppConfig {
                 "--clipboard-sync" => {
                     cfg.auto_clipboard_sync = true;
                 }
+                "--discover" => {
+                    cfg.discovery = true;
+                }
+                "--no-discover" => {
+                    cfg.discovery = false;
+                }
                 "--no-window" => {
                     cfg.open_window = false;
                 }
@@ -241,6 +250,9 @@ impl AppConfig {
         if let Some(b) = json.get("auto_clipboard_sync").and_then(|v| v.as_bool()) {
             self.auto_clipboard_sync = b;
         }
+        if let Some(b) = json.get("discovery").and_then(|v| v.as_bool()) {
+            self.discovery = b;
+        }
         if let Some(n) = json.get("max_clipboard_bytes").and_then(|v| v.as_u64()) {
             self.max_clipboard_bytes = n as usize;
         }
@@ -284,12 +296,14 @@ pub fn usage_text() -> &'static str {
   --name <name>            设置本机显示名称（默认主机名）\n\
   --bind <addr>            HTTP 监听地址（默认 0.0.0.0）\n\
   --port <port>            HTTP 服务端口（默认 18080）\n\
-  --discovery-port <port>  UDP 自动发现端口（默认 18081）\n\
+  --discovery-port <port>  UDP 自动发现端口（仅在 --discover 时使用，默认 18081）\n\
   --room <code>            局域网群组口令（默认 default）\n\
   --mode <open|paired>     安全模式（默认 open）\n\
   --pin <pin>              启用 paired 模式并指定 6 位配对码\n\
-  --clipboard-sync         开启自动剪贴板同步（默认开启）\n\
-  --no-clipboard-sync      关闭自动剪贴板同步\n\
+  --discover               启用 UDP 局域网广播自动发现（默认关闭：不广播，仅手动添加设备）\n\
+  --no-discover            关闭 UDP 自动发现（默认）\n\
+  --clipboard-sync         开启自动剪贴板同步（默认关闭：不读取也不写入剪贴板）\n\
+  --no-clipboard-sync      关闭自动剪贴板同步（默认）\n\
   --no-window              启动后不自动打开桌面聊天窗口（仅提供网页地址）\n\
   --window                 启动后自动打开桌面聊天窗口（默认行为）\
   --tray                   显示系统托盘图标（landropw.exe 默认开启，landrop.exe 默认关闭）\
