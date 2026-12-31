@@ -10,6 +10,7 @@ pub mod discovery;
 pub mod protocol;
 pub mod runtime;
 pub mod server;
+pub mod settings;
 pub mod storage;
 pub mod transfer;
 pub mod tray;

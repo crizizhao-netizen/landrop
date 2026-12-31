@@ -1,12 +1,13 @@
 //! 零外部依赖 HTTP/1.1 + SSE 服务器实现。
 
 use crate::clipboard::ClipboardBridge;
-use crate::config::AppConfig;
+use crate::config::{absolutize_path, AppConfig};
 use crate::discovery::DiscoveryService;
 use crate::protocol::{
     local_ipv4_addrs, constant_time_eq, generate_id, json_escape, now_secs, parse_json, sha256_hex,
     PeerInfo, SseEvent, TextMessage, APP_VERSION, PROTO_VERSION,
 };
+use crate::settings::{self, LiveSettings};
 use crate::storage::Storage;
 use crate::transfer;
 use crate::web;
@@ -71,6 +72,8 @@ pub struct AppState {
     pub discovery: Arc<DiscoveryService>,
     pub clipboard: Arc<ClipboardBridge>,
     pub events: Arc<EventHub>,
+    /// 可在界面「设置」中热更新的轻量设置（设备显示名）
+    pub live: Arc<LiveSettings>,
 }
 
 /// 启动 HTTP/1.1 + SSE 服务循环，支持 `shutdown` 标志优雅退出
@@ -437,6 +440,19 @@ fn handle_connection(state: Arc<AppState>, stream: TcpStream) {
         return;
     }
 
+    // 设置接口（读写设置、清理缓存、打开目录）：仅允许本机回环访问，
+    // 避免同网段其它设备读取本机路径、修改保存目录或触发清理。
+    if req.path == "/api/settings" || req.path.starts_with("/api/settings/") {
+        if !from_loopback {
+            let _ = write_error(
+                reader.get_mut(),
+                "403 Forbidden",
+                "settings are only allowed from localhost",
+            );
+            return;
+        }
+    }
+
     // 鉴权校验
     if state.config.requires_auth() && !is_public_route(&req.method, &req.path) {
         let authorized = req
@@ -509,7 +525,7 @@ fn handle_connection(state: Arc<AppState>, stream: TcpStream) {
                 json_escape(PROTO_VERSION),
                 json_escape(APP_VERSION),
                 json_escape(&state.config.device_id),
-                json_escape(&state.config.device_name),
+                json_escape(&state.live.device_name()),
                 state.config.http_port,
                 state.config.discovery_port,
                 json_escape(&state.config.room_code),
@@ -567,6 +583,18 @@ fn handle_connection(state: Arc<AppState>, stream: TcpStream) {
         }
         ("POST", "/api/clipboard/toggle") => {
             handle_clipboard_toggle(&state, &req, &mut reader);
+        }
+        ("GET", "/api/settings") => {
+            handle_get_settings(&state, reader.get_mut());
+        }
+        ("POST", "/api/settings") => {
+            handle_update_settings(&state, &req, &mut reader);
+        }
+        ("POST", "/api/settings/clear-cache") => {
+            handle_clear_cache(&state, reader.get_mut());
+        }
+        ("POST", "/api/settings/open-folder") => {
+            handle_open_folder(&state, &req, &mut reader);
         }
         ("GET", "/api/files") => {
             let files = state.storage.list_files();
@@ -798,7 +826,7 @@ fn handle_post_message(
     let msg = TextMessage {
         id: generate_id("msg"),
         from_id: state.config.device_id.clone(),
-        from_name: state.config.device_name.clone(),
+        from_name: state.live.device_name(),
         to_id: to_id.clone(),
         sha256: sha256_hex(content.as_bytes()),
         content,
@@ -1112,7 +1140,7 @@ fn handle_clipboard_push(
     let msg = TextMessage {
         id: generate_id("clip"),
         from_id: state.config.device_id.clone(),
-        from_name: state.config.device_name.clone(),
+        from_name: state.live.device_name(),
         to_id: to_id.clone(),
         content: content.clone(),
         kind: "clipboard".to_string(),
@@ -1130,7 +1158,7 @@ fn handle_clipboard_push(
     let target_count = targets.len();
     if !targets.is_empty() {
         let from_id = state.config.device_id.clone();
-        let from_name = state.config.device_name.clone();
+        let from_name = state.live.device_name();
         let token = auth_token(&state.config).map(|s| s.to_string());
         let sender_port = state.config.http_port;
         thread::spawn(move || {
@@ -1186,11 +1214,337 @@ fn handle_clipboard_toggle(
 
     let new_enabled = desired.unwrap_or_else(|| !state.clipboard.is_enabled());
     state.clipboard.set_enabled(new_enabled);
+    // 剪贴板开关属于持久化运行设置：同步写入 data/settings.json，下次启动沿用
+    let _ = settings::write_settings_file(
+        &state.live.settings_path(),
+        &state.live.device_name(),
+        &state.storage.download_dir(),
+        &state.storage.cache_dir(),
+        state.storage.max_file_bytes(),
+        state.storage.max_messages(),
+        new_enabled,
+    );
 
     let payload = format!("{{\"auto_clipboard_sync\":{new_enabled}}}");
     state.events.publish(SseEvent::new("config_change", &payload));
     let resp = format!("{{\"ok\":true,\"auto_clipboard_sync\":{new_enabled}}}");
     let _ = write_json(reader.get_mut(), "200 OK", &resp);
+}
+
+/* ============================== 设置（本机回环专用） ============================== */
+
+/// 生成 `GET /api/settings` 的 JSON：当前目录设置（精简版设置只暴露保存目录与缓存目录）+ 占用统计。
+fn build_settings_json(state: &AppState) -> String {
+    let download_dir = state.storage.download_dir();
+    let cache_dir = state.storage.cache_dir();
+    let data_dir = state.live.data_dir().to_path_buf();
+    let dl_usage = settings::dir_usage(&download_dir);
+    let cache_usage = settings::dir_usage(&cache_dir);
+    let data_usage_raw = settings::dir_usage(&data_dir);
+    // 默认缓存目录位于数据目录内部：统计时扣除，避免重复计算
+    let data_inside_cache = cache_dir != data_dir && cache_dir.starts_with(&data_dir);
+    let data_usage = if data_inside_cache {
+        settings::DirUsage {
+            bytes: data_usage_raw.bytes.saturating_sub(cache_usage.bytes),
+            files: data_usage_raw.files.saturating_sub(cache_usage.files),
+        }
+    } else {
+        data_usage_raw
+    };
+    let (free_bytes, total_bytes) = settings::disk_space(&cache_dir).unwrap_or((0, 0));
+    let log_file = state.live.log_path();
+    format!(
+        "{{\"ok\":true,\"version\":{},\"device_name\":{},\"http_port\":{},\"auth_required\":{},\"download_dir\":{},\"cache_dir\":{},\"data_dir\":{},\"settings_file\":{},\"log_file\":{},\"usage\":{{\"download_bytes\":{},\"download_files\":{},\"cache_bytes\":{},\"cache_files\":{},\"data_bytes\":{},\"data_files\":{},\"log_bytes\":{},\"free_bytes\":{},\"total_bytes\":{}}}}}",
+        json_escape(APP_VERSION),
+        json_escape(&state.live.device_name()),
+        state.config.http_port,
+        state.config.requires_auth(),
+        json_escape(&download_dir.to_string_lossy()),
+        json_escape(&cache_dir.to_string_lossy()),
+        json_escape(&data_dir.to_string_lossy()),
+        json_escape(&state.live.settings_path().to_string_lossy()),
+        json_escape(&log_file.to_string_lossy()),
+        dl_usage.bytes,
+        dl_usage.files,
+        cache_usage.bytes,
+        cache_usage.files,
+        data_usage.bytes,
+        data_usage.files,
+        std::fs::metadata(&log_file).map(|m| m.len()).unwrap_or(0),
+        free_bytes,
+        total_bytes,
+    )
+}
+
+fn handle_get_settings(state: &Arc<AppState>, stream: &mut TcpStream) {
+    let body = build_settings_json(state);
+    let _ = write_json(stream, "200 OK", &body);
+}
+
+fn is_path_ancestor(ancestor: &std::path::Path, child: &std::path::Path) -> bool {
+    ancestor != child && child.starts_with(ancestor)
+}
+
+/// 校验并准备一个可写目录：转绝对路径、拒绝磁盘根目录/受保护目录、创建并写入探针验证权限。
+fn validate_directory(
+    raw: &str,
+    label: &str,
+    forbidden: &[(&str, &std::path::Path)],
+) -> Result<std::path::PathBuf, String> {
+    let trimmed = raw.trim().trim_matches('"');
+    if trimmed.is_empty() {
+        return Err(format!("{label}不能为空"));
+    }
+    if trimmed.contains('\0') {
+        return Err(format!("{label}包含非法字符"));
+    }
+    let path = absolutize_path(std::path::Path::new(trimmed));
+    if path.parent().is_none() {
+        return Err(format!("{label}不能是磁盘根目录：{}", path.display()));
+    }
+    for (other_label, other) in forbidden {
+        if path == *other {
+            return Err(format!(
+                "{label}不能与{other_label}相同：{}",
+                path.display()
+            ));
+        }
+    }
+    std::fs::create_dir_all(&path)
+        .map_err(|e| format!("无法创建{label} {}：{e}", path.display()))?;
+    if !path.is_dir() {
+        return Err(format!("{label}不是目录：{}", path.display()));
+    }
+    let probe = path.join(format!(".landrop_write_test_{}", std::process::id()));
+    match std::fs::write(&probe, b"ok") {
+        Ok(()) => {
+            let _ = std::fs::remove_file(&probe);
+        }
+        Err(e) => {
+            return Err(format!(
+                "{label}不可写（请检查权限或换一个路径）{}：{e}",
+                path.display()
+            ));
+        }
+    }
+    Ok(path)
+}
+
+/// `POST /api/settings` —— 精简版设置：只允许修改保存目录与缓存目录（可只传其中一个）。
+/// 先校验并持久化到 settings.json，成功后再应用到运行时，避免出现「写盘失败但已生效」。
+fn handle_update_settings(
+    state: &Arc<AppState>,
+    req: &ParsedRequest,
+    reader: &mut BufReader<TcpStream>,
+) {
+    let cl = req.content_length().unwrap_or(0);
+    let body = match read_body_limited(reader, cl, 64 * 1024) {
+        Ok(b) => b,
+        Err(e) => {
+            let _ = write_error(reader.get_mut(), "413 Payload Too Large", &e);
+            return;
+        }
+    };
+    let text = String::from_utf8_lossy(&body);
+    let json = match parse_json(&text) {
+        Ok(v) => v,
+        Err(e) => {
+            let _ = write_error(reader.get_mut(), "400 Bad Request", &e);
+            return;
+        }
+    };
+    if json.as_object().is_none() {
+        let _ = write_error(
+            reader.get_mut(),
+            "400 Bad Request",
+            "settings body must be a JSON object",
+        );
+        return;
+    }
+
+    let data_dir = state.live.data_dir().to_path_buf();
+    let mut download_dir = state.storage.download_dir();
+    let mut cache_dir = state.storage.cache_dir();
+
+    if let Some(v) = json.get("download_dir") {
+        let Some(s) = v.as_str() else {
+            let _ = write_error(reader.get_mut(), "400 Bad Request", "download_dir must be a string");
+            return;
+        };
+        let forbidden = [
+            ("数据目录", data_dir.as_path()),
+            ("缓存目录", cache_dir.as_path()),
+        ];
+        match validate_directory(s, "保存目录", &forbidden) {
+            Ok(p) => download_dir = p,
+            Err(e) => {
+                let _ = write_error(reader.get_mut(), "400 Bad Request", &e);
+                return;
+            }
+        }
+    }
+
+    if let Some(v) = json.get("cache_dir") {
+        let Some(s) = v.as_str() else {
+            let _ = write_error(reader.get_mut(), "400 Bad Request", "cache_dir must be a string");
+            return;
+        };
+        let forbidden = [
+            ("数据目录", data_dir.as_path()),
+            ("保存目录", download_dir.as_path()),
+        ];
+        match validate_directory(s, "缓存目录", &forbidden) {
+            Ok(p) => {
+                if is_path_ancestor(&p, &data_dir) {
+                    let _ = write_error(
+                        reader.get_mut(),
+                        "400 Bad Request",
+                        "缓存目录不能包含数据目录（清理缓存可能误删设备 ID 与日志）",
+                    );
+                    return;
+                }
+                cache_dir = p;
+            }
+            Err(e) => {
+                let _ = write_error(reader.get_mut(), "400 Bad Request", &e);
+                return;
+            }
+        }
+    }
+
+    // 先持久化，失败则不改动任何运行状态
+    if let Err(e) = settings::write_settings_file(
+        &state.live.settings_path(),
+        &state.live.device_name(),
+        &download_dir,
+        &cache_dir,
+        state.storage.max_file_bytes(),
+        state.storage.max_messages(),
+        state.clipboard.is_enabled(),
+    ) {
+        let _ = write_error(reader.get_mut(), "500 Internal Server Error", &e);
+        return;
+    }
+
+    if download_dir != state.storage.download_dir() {
+        if let Err(e) = state.storage.set_download_dir(download_dir.clone()) {
+            let _ = write_error(reader.get_mut(), "500 Internal Server Error", &e);
+            return;
+        }
+    }
+    if cache_dir != state.storage.cache_dir() {
+        if let Err(e) = state.storage.set_cache_dir(cache_dir.clone()) {
+            let _ = write_error(reader.get_mut(), "500 Internal Server Error", &e);
+            return;
+        }
+    }
+
+    let payload = format!(
+        "{{\"download_dir\":{},\"cache_dir\":{}}}",
+        json_escape(&download_dir.to_string_lossy()),
+        json_escape(&cache_dir.to_string_lossy()),
+    );
+    state
+        .events
+        .publish(SseEvent::new("config_change", &payload));
+
+    let body = build_settings_json(state);
+    let _ = write_json(reader.get_mut(), "200 OK", &body);
+}
+
+/// `POST /api/settings/clear-cache` —— 清理缓存目录中可重建的内容（浏览器 profile 缓存、过期上传临时文件）。
+fn handle_clear_cache(state: &Arc<AppState>, stream: &mut TcpStream) {
+    let cache_dir = state.storage.cache_dir();
+    let download_dir = state.storage.download_dir();
+    let (removed, freed) = settings::cleanup_cache(&cache_dir, &download_dir);
+    let after = settings::dir_usage(&cache_dir).bytes;
+    let body = format!(
+        "{{\"ok\":true,\"removed\":{removed},\"freed_bytes\":{freed},\"cache_bytes\":{after}}}"
+    );
+    let _ = write_json(stream, "200 OK", &body);
+}
+
+/// `POST /api/settings/open-folder` —— 在资源管理器中打开保存/缓存/数据目录（仅本机回环）。
+fn handle_open_folder(
+    state: &Arc<AppState>,
+    req: &ParsedRequest,
+    reader: &mut BufReader<TcpStream>,
+) {
+    let cl = req.content_length().unwrap_or(0);
+    let body = if cl > 0 {
+        match read_body_limited(reader, cl, 16 * 1024) {
+            Ok(b) => b,
+            Err(e) => {
+                let _ = write_error(reader.get_mut(), "413 Payload Too Large", &e);
+                return;
+            }
+        }
+    } else {
+        Vec::new()
+    };
+    let which = if body.is_empty() {
+        "downloads".to_string()
+    } else {
+        let text = String::from_utf8_lossy(&body);
+        parse_json(&text)
+            .ok()
+            .and_then(|v| {
+                v.get("which")
+                    .and_then(|w| w.as_str())
+                    .map(|s| s.trim().to_ascii_lowercase())
+            })
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "downloads".to_string())
+    };
+    let path = match which.as_str() {
+        "downloads" => state.storage.download_dir(),
+        "cache" => state.storage.cache_dir(),
+        "data" => state.live.data_dir().to_path_buf(),
+        other => {
+            let _ = write_error(
+                reader.get_mut(),
+                "400 Bad Request",
+                &format!("unknown folder: {other}"),
+            );
+            return;
+        }
+    };
+    let _ = std::fs::create_dir_all(&path);
+
+    #[cfg(windows)]
+    {
+        match std::process::Command::new("explorer")
+            .arg(&path)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+        {
+            Ok(_) => {
+                let resp = format!(
+                    "{{\"ok\":true,\"which\":{},\"path\":{}}}",
+                    json_escape(&which),
+                    json_escape(&path.to_string_lossy())
+                );
+                let _ = write_json(reader.get_mut(), "200 OK", &resp);
+            }
+            Err(e) => {
+                let _ = write_error(
+                    reader.get_mut(),
+                    "500 Internal Server Error",
+                    &format!("无法打开目录：{e}"),
+                );
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = write_error(
+            reader.get_mut(),
+            "501 Not Implemented",
+            "opening folders is only supported on Windows",
+        );
+    }
 }
 
 fn handle_file_upload(
@@ -1209,7 +1563,7 @@ fn handle_file_upload(
             return;
         }
     };
-    if content_length > state.config.max_file_bytes {
+    if content_length > state.storage.max_file_bytes() {
         let _ = write_error(
             reader.get_mut(),
             "413 Payload Too Large",
@@ -1232,7 +1586,7 @@ fn handle_file_upload(
         .header("x-from-name")
         .map(percent_decode)
         .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| state.config.device_name.clone());
+        .unwrap_or_else(|| state.live.device_name());
     let expected_sha256 = req
         .header("x-sha256")
         .map(|s| s.trim().to_string())
@@ -1305,7 +1659,7 @@ fn handle_file_upload(
             if !targets.is_empty() {
                 if let Some((saved_meta, saved_path)) = state.storage.get_file(&meta.id) {
                     let from_id_push = state.config.device_id.clone();
-                    let from_name_push = state.config.device_name.clone();
+                    let from_name_push = state.live.device_name();
                     let private_to = if saved_meta.is_private() {
                         Some(saved_meta.to_id.clone())
                     } else {

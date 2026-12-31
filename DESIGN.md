@@ -472,3 +472,49 @@ landrop/
 - 实机验证：`/api/health` 返回 `version: 0.1.4`；退出后 `taskkill` 日志记录「已关闭桌面窗口进程（1 个）」「已停止。」，`landropw.exe` 与 profile Edge 进程全部消失。
 - 前端契约测试同步新事件 `message_deleted` / `messages_cleared` 与新 DOM id（`clear-conv-btn`、`send-image-btn`、`image-input`、`image-viewer`、`viewer-img`、`viewer-close-btn`、`viewer-download`）。
 - 隐私边界：删除/清空均为本机内存历史，程序重启后消息本就不保留；撤回仅在对方在线且为 v0.1.4 时同步，离线或旧版本对方可能仍保留；`/raw` 仅位图内联并带 sandbox CSP。
+
+### 10.9 v0.2.0 精简设置（保存/缓存目录、占用统计、清理缓存）与资源占用优化
+
+**背景**：用户提出「更新设置功能，调整当前保存目录、缓存目录……更新优化部分功能，保证效率提高利用率提高占用少」，并在追问后选择「精简版设置（推荐）」：界面只保留保存目录、缓存目录、占用统计与一键清理缓存，不在界面暴露设备名/上限等字段。
+
+**实现**
+
+1. **目录模型与配置优先级（`src/config.rs`）**
+   - `AppConfig` 新增 `cache_dir`（默认 `data/cache`），新增 CLI 参数 `--cache-dir <path>`；未显式指定缓存目录时自动跟随 `--data-dir` 为 `<data_dir>/cache`。
+   - 配置优先级：内置默认值 < `<data_dir>/settings.json`（界面保存）< `--config` < 命令行参数；`settings.json` 仅覆盖运行时可调项（`device_name`、`download_dir`、`cache_dir`、`max_file_bytes`、`max_messages`、`auto_clipboard_sync`）。
+   - 新增 `absolutize_path`：基于 `components().collect()` 规范化并统一为绝对路径与平台分隔符（修正 `C:/a\b` 混合路径问题）。
+
+2. **设置与缓存模块（`src/settings.rs`，新增）**
+   - `LiveSettings`：`RwLock<String>` 设备名热更新 + 数据目录位置；服务端/应用层读取设备名统一改为 `state.live.device_name()`。
+   - `dir_usage`（深度 ≤ 8、条目 ≤ 50_000、不跟随符号链接）、`disk_space`（Windows `GetDiskFreeSpaceExW`）。
+   - `write_settings_file`：先写 `.json.tmp` 再 rename 原子替换 `settings.json`。
+   - `migrate_legacy_profile`：启动时把 `<data_dir>/ui-profile` rename 迁移到 `<cache_dir>/ui-profile`。
+   - `cleanup_cache` / `remove_stale_parts`：删除浏览器可再生的缓存子目录（`Cache`、`Code Cache`、`GPUCache`、`ShaderCache`、`Crashpad`、`Service Worker/CacheStorage` 等）与超过 1 小时的 `.part`；保留 `Default/` 用户数据、接收文件与日志。
+   - `startup_cleanup`：迁移 + 创建目录 + 清理过期临时文件。
+
+3. **存储层热更新与内存封顶（`src/storage.rs`）**
+   - `download_dir` / `cache_dir` 改为 `RwLock<PathBuf>`，`max_messages` 改为 `AtomicUsize`，`max_file_bytes` 改为 `AtomicU64`；新增 getter/setter，setter 立即裁剪历史并回退 `latest_clipboard`。
+   - 上传先写 `<cache_dir>/tmp/.<id>.part`，校验通过后 `fs::rename` 到保存目录，跨盘失败退回复制并删除临时文件。
+   - 历史新增 `MAX_HISTORY_BYTES = 8 MiB` 总字节上限（至少保留 1 条），与条数上限双重封顶。
+
+4. **仅本机设置接口（`src/server.rs`）**
+   - `/api/settings`、`/api/settings/*` 非回环来源直接 `403`。
+   - `GET /api/settings`：返回 `download_dir`、`cache_dir`、`data_dir`、`settings_file`、`log_file` 以及 `usage{download_bytes, download_files, cache_bytes, cache_files, data_bytes, data_files, log_bytes, free_bytes, total_bytes}`（`data_bytes` 扣除嵌套其中的缓存目录）。
+   - `POST /api/settings`：仅接受 `download_dir` / `cache_dir`；`validate_directory` 校验非空、非根目录、不等于数据目录/彼此、可创建且可写探针，缓存目录不得为数据目录祖先（防止清理缓存误删设备 ID 与日志）；写入 `settings.json` 后热更新并推送 `config_change`。
+   - `POST /api/settings/clear-cache` → `{ok, removed, freed_bytes, cache_bytes}`；`POST /api/settings/open-folder` → `explorer` 打开 `downloads|cache|data`，未知目标 400。
+   - `handle_clipboard_toggle` 切换后同步写入 `settings.json`。
+
+5. **前端精简设置弹窗与上传队列（`web/index.html`、`web/styles.css`、`web/app.js`）**
+   - 聊天头部新增 `#settings-btn`（仅本机主机名显示），弹窗含保存目录/缓存目录输入框、打开目录按钮、占用统计、一键清理缓存、保存/取消；Esc 或点击遮罩关闭；收到 `config_change` 且弹窗打开时自动重新加载。
+   - 上传队列：`uploadQueue` + `MAX_CONCURRENT_UPLOADS = 2` + `pumpUploadQueue` / `releaseUploadSlot`，各失败路径保证释放槽位。
+   - 页面隐藏（`document.hidden`）时跳过 20 秒设备刷新与 30 秒会话重绘。
+
+6. **桌面窗口低占用（`src/app.rs`）**
+   - `launch_app_window(port, cache_dir)` 使用 `<cache_dir>/ui-profile`，追加 `--disable-background-networking --disable-component-update --disable-default-apps --disable-sync --disable-extensions --disable-background-mode --disk-cache-size=52428800`。
+   - 启动日志记录保存/缓存/数据目录；横幅新增「缓存目录」行。
+
+**版本与验证（v0.2.0）**
+- `cargo test --offline`：46 单元 + 27 集成全部通过。新增单元测试：配置优先级与 `--cache-dir` 默认跟随、目录占用递归统计、`settings.json` 往返写入、过期 `.part` 与缓存清理范围、运行时切换目录/上限生效、历史总字节封顶等；新增集成测试：`settings_get_update_persist_and_hot_apply_dirs`、`settings_rejects_invalid_directories_without_side_effects`、`clear_cache_removes_browser_caches_and_keeps_user_files`、`open_folder_rejects_unknown_target`，前端契约新增 13 个设置相关 DOM id 与 4 个设置路由/上传并发断言。
+- `cargo build --release --offline`：`landrop.exe` 889,856 字节（子系统 3）、`landropw.exe` 890,368 字节（子系统 2）。
+- 实机验证：`/api/health` 返回 `version: 0.2.0`；`/api/settings` 返回目录与占用统计；修改目录后新上传文件落到新保存目录且 `cache/tmp` 无 `.part` 残留；把保存目录设为数据目录返回 400；`clear-cache` 删除 `ui-profile/Cache`、保留 `Default/Prefs`；重启后沿用 `settings.json` 中的新目录；`data/ui-profile` 已自动迁移到 `data/cache/ui-profile`；Edge 应用窗口进程使用新的 `--user-data-dir` 与低占用参数。
+- 边界：设置接口仅本机可用；不提供远程修改；清理缓存不会删除接收文件、设备 ID、日志与设置；跨盘移动失败时退回复制。

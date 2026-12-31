@@ -31,7 +31,8 @@
     started: false,
     sseState: 'connecting',
     exited: false,
-    viewerFileId: ''
+    viewerFileId: '',
+    settings: null
   };
 
   var dom = {};
@@ -39,6 +40,10 @@
   var reconnectTimer = null;
   var sseOpenedOnce = false;
   var uploadSeq = 0;
+  var uploadQueue = [];
+  var activeUploadCount = 0;
+  // 同时上传的文件数上限：一次拖入很多文件时排队上传，避免内存、连接与磁盘 IO 被瞬间占满
+  var MAX_CONCURRENT_UPLOADS = 2;
   var dragDepth = 0;
   var uploadZone = null;
   var liveRenderQueued = false;
@@ -814,7 +819,21 @@
   function uploadFiles(fileList) {
     var files = Array.prototype.slice.call(fileList || []);
     if (!files.length) return;
-    files.forEach(function (f) { uploadOne(f); });
+    files.forEach(function (f) { uploadQueue.push(f); });
+    pumpUploadQueue();
+  }
+
+  function pumpUploadQueue() {
+    while (activeUploadCount < MAX_CONCURRENT_UPLOADS && uploadQueue.length) {
+      var next = uploadQueue.shift();
+      activeUploadCount++;
+      uploadOne(next, releaseUploadSlot);
+    }
+  }
+
+  function releaseUploadSlot() {
+    if (activeUploadCount > 0) activeUploadCount--;
+    pumpUploadQueue();
   }
 
   function isImageMime(type) {
@@ -869,8 +888,14 @@
     showToast('正在发送粘贴的图片（' + files.length + ' 张）…', 'info', 1800);
   }
 
-  function uploadOne(file) {
-    if (!state.health) { showToast('尚未连接到 LanDrop 服务', 'error'); return; }
+  function uploadOne(file, onSlotDone) {
+    var slotReleased = false;
+    function releaseSlot() {
+      if (slotReleased) return;
+      slotReleased = true;
+      if (onSlotDone) onSlotDone();
+    }
+    if (!state.health) { showToast('尚未连接到 LanDrop 服务', 'error'); releaseSlot(); return; }
     var id = 'up_' + (++uploadSeq) + '_' + Date.now().toString(36);
     var target = state.active;
     var item = { id: id, name: file.name || 'unnamed', size: file.size || 0, target: target, pct: 0, status: 'uploading', note: '', xhr: null };
@@ -896,6 +921,7 @@
     };
 
     xhr.onload = function () {
+      releaseSlot();
       var data = null;
       try { data = xhr.responseText ? JSON.parse(xhr.responseText) : null; } catch (e) { data = null; }
       if (xhr.status === 200 && data && data.id) {
@@ -931,12 +957,13 @@
       }
     };
 
-    xhr.onerror = function () { failUpload(item, '网络错误，上传中断'); };
-    xhr.onabort = function () { failUpload(item, '上传已取消'); };
+    xhr.onerror = function () { releaseSlot(); failUpload(item, '网络错误，上传中断'); };
+    xhr.onabort = function () { releaseSlot(); failUpload(item, '上传已取消'); };
 
     try {
       xhr.send(file);
     } catch (e) {
+      releaseSlot();
       failUpload(item, '无法读取文件：' + (e && e.message ? e.message : '未知错误'));
     }
   }
@@ -1222,6 +1249,9 @@
       if (data && typeof data.auto_clipboard_sync === 'boolean') {
         setClipboardEnabled(data.auto_clipboard_sync);
       }
+      if (data && (data.download_dir || data.cache_dir) && dom.settingsModal && !dom.settingsModal.classList.contains('hidden')) {
+        loadSettings().then(fillSettings).catch(function () { /* 忽略 */ });
+      }
     });
     es.addEventListener('message_deleted', function (ev) {
       var data = safeParse(ev.data);
@@ -1492,16 +1522,120 @@
       showBootError('无法连接本机 LanDrop 服务', reason + '。请确认 LanDrop 程序仍在运行；也可以右键系统托盘里的 LanDrop 图标选择「打开主界面」或「退出 LanDrop」，然后重新启动。');
     });
 
-    // 周期刷新设备在线状态与时间显示（SSE 断线时也能兜底）
+    // 周期刷新设备在线状态与时间显示（SSE 断线时也能兜底）；窗口最小化/隐藏时暂停，减少无谓占用
     window.setInterval(function () {
-      if (!state.started || state.sseState !== 'online') return;
+      if (!state.started || state.sseState !== 'online' || document.hidden) return;
       loadPeers().catch(function () { /* 忽略 */ });
     }, 20000);
 
     window.setInterval(function () {
-      if (!state.started) return;
+      if (!state.started || document.hidden) return;
       renderConvList();
     }, 30000);
+  }
+
+  /* ============================== 设置（精简版：保存目录 / 缓存目录 / 清理缓存） ============================== */
+
+  function loadSettings() {
+    return api('/api/settings');
+  }
+
+  function setSettingsError(text) {
+    if (!dom.settingsError) return;
+    dom.settingsError.textContent = text || '';
+    dom.settingsError.classList.toggle('hidden', !text);
+  }
+
+  function openSettings() {
+    if (!dom.settingsModal) return;
+    setSettingsError('');
+    dom.settingsModal.classList.remove('hidden');
+    loadSettings().then(fillSettings).catch(function (err) {
+      handleErr(err);
+      setSettingsError(err && err.message ? err.message : '无法读取设置');
+    });
+  }
+
+  function closeSettings() {
+    if (!dom.settingsModal) return;
+    dom.settingsModal.classList.add('hidden');
+    setSettingsError('');
+  }
+
+  function fillSettings(data) {
+    if (!data) return;
+    state.settings = data;
+    if (dom.setDownloadDir) dom.setDownloadDir.value = data.download_dir || '';
+    if (dom.setCacheDir) dom.setCacheDir.value = data.cache_dir || '';
+    if (!dom.settingsUsage) return;
+    var u = data.usage || {};
+    var rows = [
+      ['保存目录', fmtSize(u.download_bytes) + (u.download_files ? ' · ' + u.download_files + ' 个文件' : '')],
+      ['缓存目录', fmtSize(u.cache_bytes) + (u.cache_files ? ' · ' + u.cache_files + ' 个文件' : '')],
+      ['数据目录（不含缓存）', fmtSize(u.data_bytes) + ' · 日志 ' + fmtSize(u.log_bytes || 0)]
+    ];
+    if (u.total_bytes) rows.push(['磁盘可用', fmtSize(u.free_bytes) + ' / ' + fmtSize(u.total_bytes)]);
+    var html = rows.map(function (r) {
+      return '<div class="usage-row"><span>' + esc(r[0]) + '</span><b>' + esc(r[1]) + '</b></div>';
+    }).join('');
+    html += '<div class="usage-path" title="' + esc(data.data_dir || '') + '">数据目录：' + esc(data.data_dir || '') + '</div>';
+    dom.settingsUsage.innerHTML = html;
+  }
+
+  function saveSettings(e) {
+    if (e) e.preventDefault();
+    setSettingsError('');
+    var payload = {
+      download_dir: dom.setDownloadDir ? dom.setDownloadDir.value.trim() : '',
+      cache_dir: dom.setCacheDir ? dom.setCacheDir.value.trim() : ''
+    };
+    if (!payload.download_dir || !payload.cache_dir) {
+      setSettingsError('保存目录与缓存目录都不能为空');
+      return;
+    }
+    dom.settingsSaveBtn.disabled = true;
+    dom.settingsSaveBtn.textContent = '保存中…';
+    api('/api/settings', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    }).then(function (data) {
+      fillSettings(data);
+      closeSettings();
+      showToast('设置已保存并立即生效', 'success', 2000);
+    }).catch(function (err) {
+      if (err && !err.unauthorized) setSettingsError(err.message || '保存失败');
+      else handleErr(err);
+    }).then(function () {
+      dom.settingsSaveBtn.disabled = false;
+      dom.settingsSaveBtn.textContent = '保存设置';
+    });
+  }
+
+  function clearCacheNow() {
+    if (!window.confirm('清理缓存？\n\n将删除聊天窗口的浏览器缓存与过期的上传临时文件（浏览器会自动重建缓存）。\n已接收的文件与聊天记录不受影响。')) return;
+    dom.clearCacheBtn.disabled = true;
+    var old = dom.clearCacheBtn.textContent;
+    dom.clearCacheBtn.textContent = '清理中…';
+    api('/api/settings/clear-cache', { method: 'POST' }).then(function (data) {
+      var freed = data && data.freed_bytes ? fmtSize(data.freed_bytes) : '0 B';
+      showToast('缓存已清理，释放 ' + freed, 'success', 2400);
+      return loadSettings().then(fillSettings);
+    }).catch(function (err) {
+      if (err && !err.unauthorized) setSettingsError(err.message || '清理失败');
+      else handleErr(err);
+    }).then(function () {
+      dom.clearCacheBtn.disabled = false;
+      dom.clearCacheBtn.textContent = old || '清理缓存';
+    });
+  }
+
+  function openFolder(which) {
+    api('/api/settings/open-folder', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ which: which })
+    }).catch(handleErr);
   }
 
   /* ============================== DOM 缓存与事件绑定 ============================== */
@@ -1557,18 +1691,45 @@
     dom.authError = $('auth-error');
     dom.authSubmitBtn = $('auth-submit-btn');
     dom.toastContainer = $('toast-container');
+    dom.settingsBtn = $('settings-btn');
+    dom.settingsModal = $('settings-modal');
+    dom.settingsForm = $('settings-form');
+    dom.settingsCloseBtn = $('settings-close-btn');
+    dom.settingsCancelBtn = $('settings-cancel-btn');
+    dom.settingsSaveBtn = $('settings-save-btn');
+    dom.settingsError = $('settings-error');
+    dom.settingsUsage = $('settings-usage');
+    dom.setDownloadDir = $('set-download-dir');
+    dom.setCacheDir = $('set-cache-dir');
+    dom.openDownloadDirBtn = $('open-download-dir-btn');
+    dom.openCacheDirBtn = $('open-cache-dir-btn');
+    dom.clearCacheBtn = $('clear-cache-btn');
   }
 
   function bindEvents() {
     dom.lanUrlChip.addEventListener('click', copyLanUrl);
 
-    // 「退出程序」仅在本机页面（回环地址）显示，避免远程设备误关本机服务
+    // 「退出程序」与「设置」仅在本机页面（回环地址）显示，避免远程设备误关服务或改动本机目录
+    var host = window.location.hostname;
+    var isLocalHost = host === '127.0.0.1' || host === 'localhost' || host === '::1' || host === '[::1]';
     if (dom.exitAppBtn) {
-      var host = window.location.hostname;
-      var isLocalHost = host === '127.0.0.1' || host === 'localhost' || host === '::1' || host === '[::1]';
       if (isLocalHost) dom.exitAppBtn.classList.remove('hidden');
       dom.exitAppBtn.addEventListener('click', exitApp);
     }
+    if (dom.settingsBtn) {
+      if (isLocalHost) dom.settingsBtn.classList.remove('hidden');
+      else dom.settingsBtn.classList.add('hidden');
+      dom.settingsBtn.addEventListener('click', openSettings);
+    }
+    if (dom.settingsForm) dom.settingsForm.addEventListener('submit', saveSettings);
+    if (dom.settingsCloseBtn) dom.settingsCloseBtn.addEventListener('click', closeSettings);
+    if (dom.settingsCancelBtn) dom.settingsCancelBtn.addEventListener('click', closeSettings);
+    if (dom.settingsModal) dom.settingsModal.addEventListener('click', function (e) {
+      if (e.target === dom.settingsModal) closeSettings();
+    });
+    if (dom.openDownloadDirBtn) dom.openDownloadDirBtn.addEventListener('click', function () { openFolder('downloads'); });
+    if (dom.openCacheDirBtn) dom.openCacheDirBtn.addEventListener('click', function () { openFolder('cache'); });
+    if (dom.clearCacheBtn) dom.clearCacheBtn.addEventListener('click', clearCacheNow);
 
     if (dom.bootRetryBtn) {
       dom.bootRetryBtn.addEventListener('click', function () {
@@ -1653,7 +1814,9 @@
       if (e.target === dom.imageViewer || e.target === dom.viewerCloseBtn) closeViewer();
     });
     document.addEventListener('keydown', function (e) {
-      if (e.key === 'Escape' && state.viewerFileId) closeViewer();
+      if (e.key !== 'Escape') return;
+      if (state.viewerFileId) closeViewer();
+      else if (dom.settingsModal && !dom.settingsModal.classList.contains('hidden')) closeSettings();
     });
 
     dom.messageInput.addEventListener('input', function () {

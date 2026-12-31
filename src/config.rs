@@ -3,7 +3,7 @@
 use crate::protocol::{generate_id, generate_pin, parse_json, JsonValue};
 use std::env;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SecurityMode {
@@ -44,7 +44,11 @@ pub struct AppConfig {
     pub max_clipboard_bytes: usize,
     pub max_file_bytes: u64,
     pub max_messages: usize,
+    /// 接收文件保存目录（可在界面「设置」里运行时修改）
     pub download_dir: PathBuf,
+    /// 缓存目录：浏览器窗口配置（ui-profile）、上传临时文件（tmp）等可随时清理的内容
+    pub cache_dir: PathBuf,
+    /// 本地数据目录（device_id、landrop.log、settings.json）；启动参数决定，运行时不改
     pub data_dir: PathBuf,
     /// 启动后是否自动打开桌面聊天窗口（Edge/Chrome 应用模式）；`--no-window` 可关闭
     pub open_window: bool,
@@ -71,6 +75,9 @@ impl Default for AppConfig {
             max_file_bytes: 2 * 1024 * 1024 * 1024, // 2 GiB
             max_messages: 200,
             download_dir: PathBuf::from("downloads"),
+            // 若没有显式指定 --data-dir，默认是 data/cache；指定了 --data-dir 且未指定 --cache-dir 时
+            // 会在参数解析结束后自动调整为 <data_dir>/cache
+            cache_dir: PathBuf::from("data").join("cache"),
             data_dir: PathBuf::from("data"),
             open_window: true,
             tray: None,
@@ -88,13 +95,16 @@ pub fn default_hostname() -> String {
 }
 
 impl AppConfig {
-    /// 从配置文件（可选）与命令行参数加载配置
+    /// 从配置文件（可选）、已保存的运行设置与命令行参数加载配置。
+    /// 优先级：内置默认 < `<data_dir>/settings.json`（界面「设置」保存的值） < `--config` < 命令行参数。
     pub fn load_from_args<I: IntoIterator<Item = String>>(args: I) -> Result<Option<Self>, String> {
         let argv: Vec<String> = args.into_iter().collect();
         let mut cfg = Self::default();
         let mut config_path: Option<PathBuf> = None;
+        let mut cli_data_dir: Option<PathBuf> = None;
+        let mut cache_explicit = false;
 
-        // First pass: check --help or --config
+        // First pass: locate --help / --config / --data-dir（用于寻找已保存的设置文件）
         let mut i = 0;
         while i < argv.len() {
             match argv[i].as_str() {
@@ -106,20 +116,41 @@ impl AppConfig {
                     let p = argv.get(i).ok_or("--config requires a path")?;
                     config_path = Some(PathBuf::from(p));
                 }
+                "--data-dir" => {
+                    i += 1;
+                    let p = argv.get(i).ok_or("--data-dir requires a value")?;
+                    cli_data_dir = Some(PathBuf::from(p));
+                }
                 _ => {}
             }
             i += 1;
         }
 
+        // 1. 已保存的界面设置（settings.json）：只覆盖运行时可调项，不覆盖端口/PIN/数据目录
+        let saved_data_dir = cli_data_dir.clone().unwrap_or_else(|| cfg.data_dir.clone());
+        let settings_path = saved_data_dir.join("settings.json");
+        if let Ok(text) = fs::read_to_string(&settings_path) {
+            if let Ok(json) = parse_json(&text) {
+                cfg.apply_runtime_json(&json);
+                if json.get("cache_dir").and_then(|v| v.as_str()).is_some() {
+                    cache_explicit = true;
+                }
+            }
+        }
+
+        // 2. 显式 --config 配置文件
         if let Some(p) = config_path {
             let text = fs::read_to_string(&p)
                 .map_err(|e| format!("failed to read config {}: {e}", p.display()))?;
             let json = parse_json(&text)
                 .map_err(|e| format!("invalid json in config {}: {e}", p.display()))?;
             cfg.apply_json(&json);
+            if json.get("cache_dir").and_then(|v| v.as_str()).is_some() {
+                cache_explicit = true;
+            }
         }
 
-        // Second pass: CLI overrides
+        // 3. CLI overrides
         let mut i = 0;
         while i < argv.len() {
             match argv[i].as_str() {
@@ -189,6 +220,13 @@ impl AppConfig {
                         argv.get(i).ok_or("--download-dir requires a value")?,
                     );
                 }
+                "--cache-dir" => {
+                    i += 1;
+                    cfg.cache_dir = PathBuf::from(
+                        argv.get(i).ok_or("--cache-dir requires a value")?,
+                    );
+                    cache_explicit = true;
+                }
                 "--data-dir" => {
                     i += 1;
                     cfg.data_dir =
@@ -200,6 +238,15 @@ impl AppConfig {
             }
             i += 1;
         }
+
+        // 未显式指定缓存目录时跟随数据目录：<data_dir>/cache
+        if !cache_explicit {
+            cfg.cache_dir = cfg.data_dir.join("cache");
+        }
+        // 统一转为绝对路径，界面设置展示、持久化与跨目录移动文件更稳定
+        cfg.download_dir = absolutize_path(&cfg.download_dir);
+        cfg.cache_dir = absolutize_path(&cfg.cache_dir);
+        cfg.data_dir = absolutize_path(&cfg.data_dir);
 
         // Persist device_id if possible inside data_dir
         let _ = fs::create_dir_all(&cfg.data_dir);
@@ -214,7 +261,37 @@ impl AppConfig {
         }
 
         let _ = fs::create_dir_all(&cfg.download_dir);
+        let _ = fs::create_dir_all(&cfg.cache_dir);
         Ok(Some(cfg))
+    }
+
+    /// 应用界面「设置」保存的运行时设置（settings.json）。
+    /// 只包含可在界面调整并热更新的字段；端口、PIN、数据目录等仍由命令行/配置文件决定。
+    fn apply_runtime_json(&mut self, json: &JsonValue) {
+        if let Some(s) = json.get("device_name").and_then(|v| v.as_str()) {
+            if !s.trim().is_empty() {
+                self.device_name = s.trim().to_string();
+            }
+        }
+        if let Some(s) = json.get("download_dir").and_then(|v| v.as_str()) {
+            if !s.trim().is_empty() {
+                self.download_dir = PathBuf::from(s.trim());
+            }
+        }
+        if let Some(s) = json.get("cache_dir").and_then(|v| v.as_str()) {
+            if !s.trim().is_empty() {
+                self.cache_dir = PathBuf::from(s.trim());
+            }
+        }
+        if let Some(n) = json.get("max_file_bytes").and_then(|v| v.as_u64()) {
+            self.max_file_bytes = n;
+        }
+        if let Some(n) = json.get("max_messages").and_then(|v| v.as_u64()) {
+            self.max_messages = (n as usize).max(1);
+        }
+        if let Some(b) = json.get("auto_clipboard_sync").and_then(|v| v.as_bool()) {
+            self.auto_clipboard_sync = b;
+        }
     }
 
     fn apply_json(&mut self, json: &JsonValue) {
@@ -267,6 +344,11 @@ impl AppConfig {
                 self.download_dir = PathBuf::from(s.trim());
             }
         }
+        if let Some(s) = json.get("cache_dir").and_then(|v| v.as_str()) {
+            if !s.trim().is_empty() {
+                self.cache_dir = PathBuf::from(s.trim());
+            }
+        }
         if let Some(s) = json.get("data_dir").and_then(|v| v.as_str()) {
             if !s.trim().is_empty() {
                 self.data_dir = PathBuf::from(s.trim());
@@ -283,6 +365,19 @@ impl AppConfig {
     pub fn requires_auth(&self) -> bool {
         self.security_mode == SecurityMode::Paired && !self.pin.is_empty()
     }
+}
+
+/// 将相对路径转换为基于当前工作目录的绝对路径，并规范化分隔符与冗余成分。
+pub fn absolutize_path(p: &Path) -> PathBuf {
+    let joined = if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        env::current_dir()
+            .map(|cwd| cwd.join(p))
+            .unwrap_or_else(|_| p.to_path_buf())
+    };
+    // 通过 components 重组：Windows 下统一为 `\` 分隔并去掉 `.`，避免 `C:/a\b\cache` 这类混合路径
+    joined.components().collect()
 }
 
 pub fn usage_text() -> &'static str {
@@ -309,6 +404,88 @@ pub fn usage_text() -> &'static str {
   --tray                   显示系统托盘图标（landropw.exe 默认开启，landrop.exe 默认关闭）\
   --no-tray                不显示系统托盘图标\n\
   --download-dir <path>    接收文件保存目录（默认 downloads）\n\
+  --cache-dir <path>       缓存目录（浏览器窗口配置、上传临时文件；默认 <data-dir>/cache）\n\
   --data-dir <path>        本地数据目录（默认 data）\n\
   -h, --help               显示帮助信息\n"
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::generate_id;
+
+    fn temp_root(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "landrop_config_test_{}_{}_{}",
+            label,
+            std::process::id(),
+            generate_id("t")
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn saved_settings_apply_before_config_and_cli_still_wins() {
+        let root = temp_root("settings");
+        let data = root.join("data");
+        fs::create_dir_all(&data).unwrap();
+        let saved_dl = root.join("saved_dl");
+        let saved_cache = root.join("saved_cache");
+        let settings_path = data.join("settings.json");
+        fs::write(
+            &settings_path,
+            format!(
+                "{{\"device_name\":\"SavedName\",\"download_dir\":{},\"cache_dir\":{},\"max_messages\":77,\"auto_clipboard_sync\":true}}",
+                crate::protocol::json_escape(&saved_dl.to_string_lossy()),
+                crate::protocol::json_escape(&saved_cache.to_string_lossy()),
+            ),
+        )
+        .unwrap();
+
+        let args = vec![
+            "--data-dir".to_string(),
+            data.to_string_lossy().to_string(),
+            "--name".to_string(),
+            "CliName".to_string(),
+        ];
+        let cfg = AppConfig::load_from_args(args).unwrap().unwrap();
+        // 命令行优先级最高
+        assert_eq!(cfg.device_name, "CliName");
+        // settings.json 中保存的目录与上限生效
+        assert_eq!(cfg.download_dir, saved_dl);
+        assert_eq!(cfg.cache_dir, saved_cache);
+        assert_eq!(cfg.max_messages, 77);
+        assert!(cfg.auto_clipboard_sync);
+        // 目录会被自动创建
+        assert!(saved_dl.is_dir());
+        assert!(saved_cache.is_dir());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cache_dir_defaults_to_data_dir_cache_and_cli_cache_dir_overrides() {
+        let root = temp_root("cachedir");
+        let data = root.join("mydata");
+        let cfg = AppConfig::load_from_args(vec![
+            "--data-dir".to_string(),
+            data.to_string_lossy().to_string(),
+        ])
+        .unwrap()
+        .unwrap();
+        assert_eq!(cfg.cache_dir, data.join("cache"));
+
+        let custom = root.join("custom_cache");
+        let cfg2 = AppConfig::load_from_args(vec![
+            "--data-dir".to_string(),
+            data.to_string_lossy().to_string(),
+            "--cache-dir".to_string(),
+            custom.to_string_lossy().to_string(),
+        ])
+        .unwrap()
+        .unwrap();
+        assert_eq!(cfg2.cache_dir, custom);
+        let _ = fs::remove_dir_all(&root);
+    }
 }

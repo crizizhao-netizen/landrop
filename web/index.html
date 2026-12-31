@@ -93,6 +93,13 @@
             </svg>
             <span>发送文件</span>
           </button>
+          <button type="button" class="soft-btn hidden" id="settings-btn" title="设置：保存目录 / 缓存目录 / 清理缓存">
+            <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="12" cy="12" r="3.2"></circle>
+              <path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1Z"></path>
+            </svg>
+            <span>设置</span>
+          </button>
           <button type="button" class="soft-btn danger" id="clear-conv-btn" title="清空当前会话的消息记录（仅本机）">
             <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <path d="M4 7h16"></path><path d="M9 7V4.8h6V7"></path>
@@ -159,6 +166,46 @@
     <div class="viewer-bar">
       <span class="viewer-name" id="viewer-name"></span>
       <a class="viewer-download" id="viewer-download" href="#" download>下载原图</a>
+    </div>
+  </div>
+
+  <!-- 设置弹窗（仅本机页面可用）：保存目录 / 缓存目录 / 占用统计 / 清理缓存 -->
+  <div class="modal hidden" id="settings-modal" role="dialog" aria-modal="true" aria-labelledby="settings-title">
+    <div class="modal-card settings-card">
+      <div class="settings-head">
+        <div>
+          <h2 id="settings-title">设置</h2>
+          <p class="settings-sub">仅本机可修改 · 保存后立即生效</p>
+        </div>
+        <button type="button" class="icon-btn" id="settings-close-btn" title="关闭" aria-label="关闭">
+          <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"></path></svg>
+        </button>
+      </div>
+      <form id="settings-form" autocomplete="off">
+        <div class="set-field">
+          <label class="set-label" for="set-download-dir">接收文件保存目录</label>
+          <div class="set-input-row">
+            <input type="text" id="set-download-dir" spellcheck="false" placeholder="例如 D:\LanDrop\downloads">
+            <button type="button" class="mini-btn" id="open-download-dir-btn" title="在资源管理器中打开">打开</button>
+          </div>
+        </div>
+        <div class="set-field">
+          <label class="set-label" for="set-cache-dir">缓存目录</label>
+          <div class="set-input-row">
+            <input type="text" id="set-cache-dir" spellcheck="false" placeholder="例如 D:\LanDrop\cache">
+            <button type="button" class="mini-btn" id="open-cache-dir-btn" title="在资源管理器中打开">打开</button>
+          </div>
+          <p class="set-hint">存放聊天窗口的浏览器配置与上传临时文件，可随时清理，不影响已接收的文件。</p>
+        </div>
+        <div class="set-usage" id="settings-usage"></div>
+        <div class="set-actions">
+          <button type="button" class="mini-btn" id="clear-cache-btn" title="清理浏览器缓存与过期上传临时文件">清理缓存</button>
+          <span class="spacer"></span>
+          <button type="button" class="mini-btn" id="settings-cancel-btn">取消</button>
+          <button type="submit" class="mini-btn primary" id="settings-save-btn">保存设置</button>
+        </div>
+        <div class="settings-error hidden" id="settings-error"></div>
+      </form>
     </div>
   </div>
 

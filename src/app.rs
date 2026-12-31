@@ -15,6 +15,7 @@ use crate::protocol::{
 };
 use crate::runtime;
 use crate::server::{run_http_server, AppState, EventHub};
+use crate::settings::{self, LiveSettings};
 use crate::storage::Storage;
 use crate::transfer;
 use crate::tray;
@@ -23,7 +24,7 @@ use std::env;
 use std::fs::OpenOptions;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
@@ -194,6 +195,17 @@ fn run_with_tray(gui_default_tray: bool) -> Result<(), String> {
         cfg.tray,
         cfg.open_window
     ));
+    // 启动清理：迁移旧版浏览器 profile 到缓存目录，删除残留的过期上传临时文件，保证占用最小
+    let stale_removed = settings::startup_cleanup(&cfg);
+    if stale_removed > 0 {
+        log_line(&format!("启动清理：删除过期上传临时文件 {stale_removed} 个"));
+    }
+    log_line(&format!(
+        "目录：保存={}，缓存={}，数据={}",
+        cfg.download_dir.display(),
+        cfg.cache_dir.display(),
+        cfg.data_dir.display()
+    ));
     let tray_wanted = cfg.tray.unwrap_or(gui_default_tray);
 
     shutdown_signal::install();
@@ -227,7 +239,7 @@ fn run_with_tray(gui_default_tray: bool) -> Result<(), String> {
                     "[landrop] 检测到本机已有 LanDrop 实例在运行（{url}），已复用该实例并打开窗口。\n"
                 ));
                 if cfg.open_window {
-                    launch_app_window(&cfg);
+                    launch_app_window(cfg.http_port, &cfg.cache_dir);
                 }
                 return Ok(());
             }
@@ -249,9 +261,11 @@ fn run_with_tray(gui_default_tray: bool) -> Result<(), String> {
     // 2. 组装共享状态
     let storage = Arc::new(Storage::new(
         cfg.download_dir.clone(),
+        cfg.cache_dir.clone(),
         cfg.max_messages,
         cfg.max_file_bytes,
     ));
+    let live = Arc::new(LiveSettings::new(&cfg));
     let discovery = Arc::new(DiscoveryService::new(cfg.clone()));
     let clipboard = Arc::new(ClipboardBridge::new(
         Arc::new(SystemClipboard::new()),
@@ -266,6 +280,7 @@ fn run_with_tray(gui_default_tray: bool) -> Result<(), String> {
         discovery: Arc::clone(&discovery),
         clipboard,
         events: Arc::clone(&events),
+        live,
     });
 
     // 3. 启动 UDP 发现（默认关闭：隐私模式不广播、不监听，仅手动添加设备；--discover 可显式启用）
@@ -307,8 +322,13 @@ fn run_with_tray(gui_default_tray: bool) -> Result<(), String> {
     // 5.1 系统托盘图标（Windows）：窗口被关闭或页面卡住时，仍可从托盘重新打开窗口 / 退出程序。
     //     先创建托盘再打开窗口，保证窗口启动期间用户也能操作托盘。
     let tray_handle = if tray_wanted {
-        let cfg_for_tray = cfg.clone();
-        let open_cb: Arc<dyn Fn() + Send + Sync> = Arc::new(move || launch_app_window(&cfg_for_tray));
+        let state_for_window = Arc::clone(&state);
+        let open_cb: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            launch_app_window(
+                state_for_window.config.http_port,
+                &state_for_window.storage.cache_dir(),
+            )
+        });
         match tray::start(cfg.http_port, open_cb) {
             Ok(handle) => {
                 log_line(&format!(
@@ -338,7 +358,7 @@ fn run_with_tray(gui_default_tray: bool) -> Result<(), String> {
     // 5.2 自动打开桌面聊天窗口（独立应用窗口，无地址栏；--no-window 可关闭）
     if cfg.open_window {
         log_line("准备打开桌面聊天窗口");
-        launch_app_window(&cfg);
+        launch_app_window(cfg.http_port, &cfg.cache_dir);
     }
 
     // 6. 主线程等待退出信号（Ctrl+C / 关闭控制台窗口 / 界面「退出程序」/ 托盘菜单「退出」）
@@ -541,7 +561,7 @@ fn spawn_clipboard_watcher(
                 let msg = TextMessage {
                     id: crate::protocol::generate_id("clip"),
                     from_id: state.config.device_id.clone(),
-                    from_name: state.config.device_name.clone(),
+                    from_name: state.live.device_name(),
                     to_id: "all".to_string(),
                     content: text.clone(),
                     kind: "clipboard".to_string(),
@@ -562,7 +582,7 @@ fn spawn_clipboard_watcher(
                     continue;
                 }
                 let from_id = state.config.device_id.clone();
-                let from_name = state.config.device_name.clone();
+                let from_name = state.live.device_name();
                 let sender_port = state.config.http_port;
                 let token = if state.config.requires_auth() {
                     Some(state.config.pin.clone())
@@ -592,15 +612,18 @@ fn spawn_clipboard_watcher(
 }
 
 /// 启动桌面聊天窗口：优先用 Edge / Chrome 的 `--app` 应用模式（没有地址栏、独立任务栏图标），
-/// 使用独立 profile 目录（在数据目录下），未找到 Chromium 内核浏览器时回退到默认浏览器。
-fn launch_app_window(cfg: &AppConfig) {
-    let url = format!("http://127.0.0.1:{}/", cfg.http_port);
+/// 使用缓存目录下的独立 profile（`<cache_dir>/ui-profile`），未找到 Chromium 内核浏览器时回退到默认浏览器。
+///
+/// 资源优化：关闭后台联网、组件更新、同步、扩展、后台驻留，并把 HTTP 磁盘缓存限制在 50 MB，
+/// 显著降低浏览器的内存、CPU 与磁盘占用（对纯本机页面无任何功能影响）。
+fn launch_app_window(port: u16, cache_dir: &Path) {
+    let url = format!("http://127.0.0.1:{port}/");
 
     #[cfg(windows)]
     {
         match find_chromium_browser() {
             Some(browser) => {
-                let profile_dir = cfg.data_dir.join("ui-profile");
+                let profile_dir = cache_dir.join("ui-profile");
                 let _ = std::fs::create_dir_all(&profile_dir);
                 let mut cmd = std::process::Command::new(&browser);
                 cmd.arg(format!("--app={url}"))
@@ -608,6 +631,13 @@ fn launch_app_window(cfg: &AppConfig) {
                     .arg("--window-size=1140,760")
                     .arg("--no-first-run")
                     .arg("--no-default-browser-check")
+                    .arg("--disable-background-networking")
+                    .arg("--disable-component-update")
+                    .arg("--disable-default-apps")
+                    .arg("--disable-sync")
+                    .arg("--disable-extensions")
+                    .arg("--disable-background-mode")
+                    .arg("--disk-cache-size=52428800")
                     .arg("--disable-features=Translate")
                     .stdin(std::process::Stdio::null())
                     .stdout(std::process::Stdio::null())
@@ -763,6 +793,7 @@ fn banner_text(cfg: &AppConfig, discovery_enabled: bool, discovery_ok: bool, tra
         }
     ));
     out.push_str(&format!("  接收目录   : {}\n", cfg.download_dir.display()));
+    out.push_str(&format!("  缓存目录   : {}（窗口配置与上传临时文件，可在界面设置里清理）\n", cfg.cache_dir.display()));
     out.push_str(&format!("  数据目录   : {}\n", cfg.data_dir.display()));
     out.push_str("------------------------------------------------------------\n");
     if cfg.open_window {
@@ -829,6 +860,7 @@ mod tests {
         assert!(text.contains("退出"));
         assert!(text.contains("隐私模式"));
         assert!(text.contains("剪贴板同步 : 关闭"));
+        assert!(text.contains("缓存目录"));
         assert!(!text.contains("系统托盘"));
 
         let with_tray = banner_text(&cfg, cfg.discovery, true, true);

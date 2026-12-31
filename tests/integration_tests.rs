@@ -7,8 +7,9 @@
 use landrop::clipboard::{ClipboardBridge, MockClipboard};
 use landrop::config::{AppConfig, SecurityMode};
 use landrop::discovery::DiscoveryService;
-use landrop::protocol::{parse_json, sha256_hex};
+use landrop::protocol::{json_escape, parse_json, sha256_hex};
 use landrop::server::{run_http_server, AppState, EventHub};
+use landrop::settings::LiveSettings;
 use landrop::storage::Storage;
 use landrop::transfer;
 
@@ -49,6 +50,7 @@ impl Node {
         cfg.device_name = format!("测试节点-{tag}");
         cfg.bind_addr = "127.0.0.1".to_string();
         cfg.download_dir = root.join("downloads");
+        cfg.cache_dir = root.join("cache");
         cfg.data_dir = root.join("data");
         cfg.auto_clipboard_sync = true;
         tweak(&mut cfg);
@@ -59,9 +61,11 @@ impl Node {
 
         let storage = Arc::new(Storage::new(
             cfg.download_dir.clone(),
+            cfg.cache_dir.clone(),
             cfg.max_messages,
             cfg.max_file_bytes,
         ));
+        let live = Arc::new(LiveSettings::new(&cfg));
         let discovery = Arc::new(DiscoveryService::new(cfg.clone()));
         let mock = Arc::new(MockClipboard::new());
         let clipboard = Arc::new(ClipboardBridge::new(
@@ -76,6 +80,7 @@ impl Node {
             discovery,
             clipboard,
             events,
+            live,
         });
         let shutdown = Arc::new(AtomicBool::new(false));
         let st = Arc::clone(&state);
@@ -759,6 +764,10 @@ fn embedded_web_ui_is_served_from_single_binary() {
         "manual-peer-form", "toast-container", "chat-title", "chat-avatar",
         "exit-app-btn", "exit-overlay", "clear-conv-btn", "send-image-btn", "image-input",
         "image-viewer", "viewer-img", "viewer-close-btn", "viewer-download",
+        "settings-btn", "settings-modal", "settings-form", "settings-close-btn",
+        "settings-cancel-btn", "settings-save-btn", "settings-error", "settings-usage",
+        "set-download-dir", "set-cache-dir", "open-download-dir-btn", "open-cache-dir-btn",
+        "clear-cache-btn",
     ] {
         assert!(html.contains(&format!("id=\"{id}\"")), "index.html 缺少元素 id={id}");
         assert!(js_text.contains(&format!("'{id}'")), "app.js 未引用元素 id={id}");
@@ -769,6 +778,10 @@ fn embedded_web_ui_is_served_from_single_binary() {
     assert!(js_text.contains("/download"), "前端缺少文件下载链接");
     assert!(js_text.contains("/raw"), "前端缺少图片内联预览地址");
     assert!(js_text.contains("/api/shutdown"), "前端缺少退出程序接口调用");
+    assert!(js_text.contains("/api/settings"), "前端缺少设置接口调用");
+    assert!(js_text.contains("/api/settings/clear-cache"), "前端缺少清理缓存接口调用");
+    assert!(js_text.contains("/api/settings/open-folder"), "前端缺少打开目录接口调用");
+    assert!(js_text.contains("MAX_CONCURRENT_UPLOADS"), "前端缺少上传并发上限控制");
     assert!(js_text.contains("to_id"), "前端未使用文件定向标记 to_id");
     assert!(js_text.contains("data-del-msg"), "前端缺少消息删除按钮");
     assert!(js_text.contains("data-preview-file"), "前端缺少图片预览触发");
@@ -1260,4 +1273,195 @@ fn peer_presence_bye_marks_offline_and_inbound_restores_online() {
     let ev2 = recv_event(&rx_a2, "peer_update", Duration::from_secs(5));
     assert!(ev2.data.contains("\"online\":true"), "{}", ev2.data);
     assert!(a.state.discovery.find_peer(&peer_id).unwrap().online);
+}
+
+
+// ===================== 12. 设置（精简版）：保存目录 / 缓存目录 / 清理缓存 =====================
+
+#[test]
+fn settings_get_update_persist_and_hot_apply_dirs() {
+    let a = Node::start("a", |_| {});
+    let resp = http(a.port, "GET", "/api/settings", &[], &[]);
+    assert_eq!(resp.status, 200, "{}", resp.text());
+    let json = parse_json(&resp.text()).expect("settings json");
+    assert_eq!(json.get("ok").and_then(|v| v.as_bool()), Some(true));
+    assert_eq!(
+        json.get("download_dir").and_then(|v| v.as_str()),
+        Some(a.root.join("downloads").to_string_lossy().as_ref())
+    );
+    assert_eq!(
+        json.get("cache_dir").and_then(|v| v.as_str()),
+        Some(a.root.join("cache").to_string_lossy().as_ref())
+    );
+    assert_eq!(
+        json.get("data_dir").and_then(|v| v.as_str()),
+        Some(a.root.join("data").to_string_lossy().as_ref())
+    );
+    let usage = json.get("usage").expect("usage field");
+    assert_eq!(usage.get("download_bytes").and_then(|v| v.as_u64()), Some(0));
+    assert!(json.get("settings_file").and_then(|v| v.as_str()).is_some());
+    assert!(json.get("log_file").and_then(|v| v.as_str()).is_some());
+
+    let new_dl = a.root.join("dl_new");
+    let new_cache = a.root.join("cache_new");
+    let payload = format!(
+        r#"{{"download_dir":{},"cache_dir":{}}}"#,
+        json_escape(&new_dl.to_string_lossy()),
+        json_escape(&new_cache.to_string_lossy())
+    );
+    let upd = post_json(a.port, "/api/settings", &payload);
+    assert_eq!(upd.status, 200, "{}", upd.text());
+    let u2 = parse_json(&upd.text()).expect("updated settings json");
+    assert_eq!(
+        u2.get("download_dir").and_then(|v| v.as_str()),
+        Some(new_dl.to_string_lossy().as_ref())
+    );
+    assert_eq!(
+        u2.get("cache_dir").and_then(|v| v.as_str()),
+        Some(new_cache.to_string_lossy().as_ref())
+    );
+
+    // 设置已持久化到 <data_dir>/settings.json，下次启动可沿用
+    let settings_file = a.root.join("data").join("settings.json");
+    let saved = parse_json(
+        &std::fs::read_to_string(&settings_file).expect("settings.json should exist"),
+    )
+    .expect("saved settings json");
+    assert_eq!(
+        saved.get("download_dir").and_then(|v| v.as_str()),
+        Some(new_dl.to_string_lossy().as_ref())
+    );
+    assert_eq!(
+        saved.get("cache_dir").and_then(|v| v.as_str()),
+        Some(new_cache.to_string_lossy().as_ref())
+    );
+
+    // 新上传写入新目录；上传临时文件在缓存目录 tmp 中且不残留 .part
+    let up = http(
+        a.port,
+        "POST",
+        "/api/files/upload",
+        &[
+            ("X-Filename", "after-settings.txt"),
+            ("X-From-Id", "node-a"),
+            ("X-From-Name", "A"),
+        ],
+        b"hello",
+    );
+    assert_eq!(up.status, 200, "{}", up.text());
+    assert!(new_dl.join("after-settings.txt").exists());
+    assert!(!a.root.join("downloads").join("after-settings.txt").exists());
+    assert!(new_cache.join("tmp").is_dir());
+    let part_left = std::fs::read_dir(new_cache.join("tmp"))
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .any(|e| e.file_name().to_string_lossy().ends_with(".part"));
+    assert!(!part_left, "upload temp file should not remain in cache tmp");
+
+    // 使用情况统计应反映实际占用（保存目录 5 字节 + 1 个文件）
+    let mid = parse_json(&http(a.port, "GET", "/api/settings", &[], &[]).text()).unwrap();
+    let usage_mid = mid.get("usage").expect("usage after upload");
+    assert!(
+        usage_mid.get("download_bytes").and_then(|v| v.as_u64()).unwrap_or(0) >= 5,
+        "download usage should include uploaded file: {}",
+        usage_mid.to_json_string()
+    );
+    assert_eq!(usage_mid.get("download_files").and_then(|v| v.as_u64()), Some(1));
+
+    // 只传 download_dir 的部分更新：缓存目录保持不变，且 config_change 推送新目录
+    let rx = a.state.events.subscribe();
+    let third = a.root.join("dl_third");
+    let payload3 = format!(r#"{{"download_dir":{}}}"#, json_escape(&third.to_string_lossy()));
+    let upd3 = post_json(a.port, "/api/settings", &payload3);
+    assert_eq!(upd3.status, 200, "{}", upd3.text());
+    let u3 = parse_json(&upd3.text()).expect("partial update json");
+    assert_eq!(
+        u3.get("download_dir").and_then(|v| v.as_str()),
+        Some(third.to_string_lossy().as_ref())
+    );
+    assert_eq!(
+        u3.get("cache_dir").and_then(|v| v.as_str()),
+        Some(new_cache.to_string_lossy().as_ref())
+    );
+    let ev = recv_event(&rx, "config_change", Duration::from_secs(5));
+    assert!(
+        ev.data.contains("dl_third"),
+        "config_change should carry new download dir: {}",
+        ev.data
+    );
+
+    // 切换目录后统计跟随新目录（dl_third 为空）
+    let after = parse_json(&http(a.port, "GET", "/api/settings", &[], &[]).text()).unwrap();
+    let usage2 = after.get("usage").expect("usage after");
+    assert_eq!(usage2.get("download_bytes").and_then(|v| v.as_u64()), Some(0));
+    assert!(usage2.get("cache_bytes").and_then(|v| v.as_u64()).is_some());
+}
+
+#[test]
+fn settings_rejects_invalid_directories_without_side_effects() {
+    let a = Node::start("a", |_| {});
+    let data_dir = a.root.join("data");
+    let downloads = a.root.join("downloads");
+    let cache = a.root.join("cache");
+
+    // 保存目录不能与数据目录相同
+    let p1 = format!(r#"{{"download_dir":{}}}"#, json_escape(&data_dir.to_string_lossy()));
+    let r1 = post_json(a.port, "/api/settings", &p1);
+    assert_eq!(r1.status, 400, "{}", r1.text());
+    assert!(r1.text().contains("不能与数据目录相同"), "{}", r1.text());
+
+    // 缓存目录不能与数据目录相同
+    let p2 = format!(r#"{{"cache_dir":{}}}"#, json_escape(&data_dir.to_string_lossy()));
+    let r2 = post_json(a.port, "/api/settings", &p2);
+    assert_eq!(r2.status, 400, "{}", r2.text());
+
+    // 缓存目录不能是数据目录的祖先（清理缓存会误删数据）
+    let p3 = format!(r#"{{"cache_dir":{}}}"#, json_escape(&a.root.to_string_lossy()));
+    let r3 = post_json(a.port, "/api/settings", &p3);
+    assert_eq!(r3.status, 400, "{}", r3.text());
+    assert!(r3.text().contains("不能包含数据目录"), "{}", r3.text());
+
+    // 不能为空、类型错误、非对象
+    let r4 = post_json(a.port, "/api/settings", r#"{"download_dir":"   "}"#);
+    assert_eq!(r4.status, 400, "{}", r4.text());
+    let r5 = post_json(a.port, "/api/settings", r#"{"download_dir":123}"#);
+    assert_eq!(r5.status, 400, "{}", r5.text());
+    let r6 = post_json(a.port, "/api/settings", r#"[1,2,3]"#);
+    assert_eq!(r6.status, 400, "{}", r6.text());
+
+    // 失败的请求不得写盘或改动运行状态
+    assert!(!a.root.join("data").join("settings.json").exists());
+    assert_eq!(a.state.storage.download_dir(), downloads);
+    assert_eq!(a.state.storage.cache_dir(), cache);
+}
+
+#[test]
+fn clear_cache_removes_browser_caches_and_keeps_user_files() {
+    let a = Node::start("a", |_| {});
+    let cache_dir = a.state.storage.cache_dir();
+    std::fs::create_dir_all(cache_dir.join("ui-profile/Cache")).unwrap();
+    std::fs::create_dir_all(cache_dir.join("ui-profile/Default")).unwrap();
+    std::fs::write(cache_dir.join("ui-profile/Cache/c0"), vec![7u8; 4096]).unwrap();
+    std::fs::write(cache_dir.join("ui-profile/Default/Preferences"), b"keep").unwrap();
+    // 用户已接收的文件必须保留
+    std::fs::create_dir_all(a.state.storage.download_dir()).unwrap();
+    std::fs::write(a.state.storage.download_dir().join("report.txt"), b"user file").unwrap();
+
+    let resp = post_json(a.port, "/api/settings/clear-cache", "");
+    assert_eq!(resp.status, 200, "{}", resp.text());
+    let json = parse_json(&resp.text()).expect("clear cache json");
+    assert_eq!(json.get("ok").and_then(|v| v.as_bool()), Some(true));
+    let freed = json.get("freed_bytes").and_then(|v| v.as_u64()).unwrap_or(0);
+    assert!(freed >= 4096, "freed bytes should include profile cache: {freed}");
+    assert!(!cache_dir.join("ui-profile/Cache").exists());
+    assert!(cache_dir.join("ui-profile/Default/Preferences").exists());
+    assert!(a.state.storage.download_dir().join("report.txt").exists());
+}
+
+#[test]
+fn open_folder_rejects_unknown_target() {
+    let a = Node::start("a", |_| {});
+    let resp = post_json(a.port, "/api/settings/open-folder", r#"{"which":"nope"}"#);
+    assert_eq!(resp.status, 400, "{}", resp.text());
+    assert!(resp.text().contains("unknown folder"), "{}", resp.text());
 }

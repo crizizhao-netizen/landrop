@@ -5,13 +5,16 @@ use std::collections::VecDeque;
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Mutex, RwLock};
 
 const MAX_FILENAME_BYTES: usize = 180;
 const STREAM_BUF_SIZE: usize = 64 * 1024;
 const FALLBACK_FILENAME: &str = "unnamed_file";
 /// 剪贴板消息最多保留的条数（单条最大 1MB，避免长时间运行后内存与界面渲染不断膨胀）。
 const MAX_CLIPBOARD_MESSAGES: usize = 30;
+/// 内存消息历史的内容总字节上限（约 8 MiB）：即使条数未超上限，超长消息也不会无限占用内存。
+const MAX_HISTORY_BYTES: usize = 8 * 1024 * 1024;
 
 const WINDOWS_RESERVED_NAMES: &[&str] = &[
     "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
@@ -200,20 +203,31 @@ struct StorageInner {
 }
 
 /// 线程安全的内存索引与磁盘文件存储管理器。
+///
+/// 保存目录、缓存目录、大小/条数上限都可在运行时修改（界面「设置」），
+/// 修改后对后续上传立即生效；已经接收的文件仍保留原路径，可正常下载与删除。
 pub struct Storage {
-    download_dir: PathBuf,
-    max_messages: usize,
-    max_file_bytes: u64,
+    download_dir: RwLock<PathBuf>,
+    cache_dir: RwLock<PathBuf>,
+    max_messages: AtomicUsize,
+    max_file_bytes: AtomicU64,
     inner: Mutex<StorageInner>,
 }
 
 impl Storage {
-    pub fn new(download_dir: PathBuf, max_messages: usize, max_file_bytes: u64) -> Self {
+    pub fn new(
+        download_dir: PathBuf,
+        cache_dir: PathBuf,
+        max_messages: usize,
+        max_file_bytes: u64,
+    ) -> Self {
         let _ = fs::create_dir_all(&download_dir);
+        let _ = fs::create_dir_all(&cache_dir);
         Self {
-            download_dir,
-            max_messages,
-            max_file_bytes,
+            download_dir: RwLock::new(download_dir),
+            cache_dir: RwLock::new(cache_dir),
+            max_messages: AtomicUsize::new(max_messages),
+            max_file_bytes: AtomicU64::new(max_file_bytes),
             inner: Mutex::new(StorageInner {
                 messages: VecDeque::new(),
                 latest_clipboard: None,
@@ -222,8 +236,77 @@ impl Storage {
         }
     }
 
-    pub fn download_dir(&self) -> &Path {
-        &self.download_dir
+    /// 当前接收文件保存目录
+    pub fn download_dir(&self) -> PathBuf {
+        self.download_dir
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_else(|e| e.into_inner().clone())
+    }
+
+    /// 当前缓存目录（上传临时文件放在其 `tmp` 子目录）
+    pub fn cache_dir(&self) -> PathBuf {
+        self.cache_dir
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_else(|e| e.into_inner().clone())
+    }
+
+    pub fn max_file_bytes(&self) -> u64 {
+        self.max_file_bytes.load(Ordering::Relaxed)
+    }
+
+    pub fn max_messages(&self) -> usize {
+        self.max_messages.load(Ordering::Relaxed)
+    }
+
+    /// 运行时切换保存目录；创建失败时保持原目录不变。
+    pub fn set_download_dir(&self, dir: PathBuf) -> Result<(), String> {
+        fs::create_dir_all(&dir).map_err(|e| format!("无法创建保存目录 {}：{e}", dir.display()))?;
+        if let Ok(mut g) = self.download_dir.write() {
+            *g = dir;
+        }
+        Ok(())
+    }
+
+    /// 运行时切换缓存目录；创建失败时保持原目录不变。
+    pub fn set_cache_dir(&self, dir: PathBuf) -> Result<(), String> {
+        fs::create_dir_all(dir.join("tmp"))
+            .map_err(|e| format!("无法创建缓存目录 {}：{e}", dir.display()))?;
+        if let Ok(mut g) = self.cache_dir.write() {
+            *g = dir;
+        }
+        Ok(())
+    }
+
+    /// 运行时调整单文件上限。
+    pub fn set_max_file_bytes(&self, bytes: u64) {
+        self.max_file_bytes.store(bytes, Ordering::Relaxed);
+    }
+
+    /// 运行时调整历史消息保留条数；调小时立即裁剪最旧的消息。
+    pub fn set_max_messages(&self, count: usize) {
+        let count = count.max(1);
+        self.max_messages.store(count, Ordering::Relaxed);
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        while inner.messages.len() > count {
+            inner.messages.pop_front();
+        }
+        // 裁剪只从队首移除最旧消息，最新剪贴板记录不受影响；但若其被移除则回退
+        if inner.latest_clipboard.is_some() {
+            let still_there = inner
+                .messages
+                .iter()
+                .any(|m| Some(&m.id) == inner.latest_clipboard.as_ref().map(|c| &c.id));
+            if !still_there {
+                inner.latest_clipboard = inner
+                    .messages
+                    .iter()
+                    .rev()
+                    .find(|m| m.kind == "clipboard")
+                    .cloned();
+            }
+        }
     }
 
     pub fn add_message(&self, msg: TextMessage) {
@@ -231,12 +314,13 @@ impl Storage {
         if msg.kind == "clipboard" {
             inner.latest_clipboard = Some(msg.clone());
         }
-        if self.max_messages == 0 {
+        let max_messages = self.max_messages.load(Ordering::Relaxed);
+        if max_messages == 0 {
             return;
         }
         let is_clipboard = msg.kind == "clipboard";
         inner.messages.push_back(msg);
-        while inner.messages.len() > self.max_messages {
+        while inner.messages.len() > max_messages {
             inner.messages.pop_front();
         }
         // 剪贴板消息每条最大可达 max_clipboard_bytes（默认 1MB），若长期保留 200 条会占用
@@ -257,6 +341,27 @@ impl Storage {
                         true
                     }
                 });
+            }
+        }
+        // 总内容字节上限：长时间运行后超长文本不会无限占内存（始终至少保留最新 1 条）
+        let mut total_bytes: usize = inner.messages.iter().map(|m| m.content.len()).sum();
+        while total_bytes > MAX_HISTORY_BYTES && inner.messages.len() > 1 {
+            if let Some(old) = inner.messages.pop_front() {
+                total_bytes = total_bytes.saturating_sub(old.content.len());
+                if old.kind == "clipboard" {
+                    let still = inner
+                        .messages
+                        .iter()
+                        .any(|m| Some(&m.id) == inner.latest_clipboard.as_ref().map(|c| &c.id));
+                    if !still {
+                        inner.latest_clipboard = inner
+                            .messages
+                            .iter()
+                            .rev()
+                            .find(|m| m.kind == "clipboard")
+                            .cloned();
+                    }
+                }
             }
         }
     }
@@ -335,19 +440,25 @@ impl Storage {
         to_id: &str,
         expected_sha256: Option<&str>,
     ) -> Result<FileMeta, String> {
-        if declared_len > self.max_file_bytes {
+        let max_file_bytes = self.max_file_bytes();
+        if declared_len > max_file_bytes {
             return Err(format!(
-                "file size {declared_len} exceeds limit {}",
-                self.max_file_bytes
+                "file size {declared_len} exceeds limit {max_file_bytes}"
             ));
         }
 
-        fs::create_dir_all(&self.download_dir)
+        let download_dir = self.download_dir();
+        let cache_dir = self.cache_dir();
+        fs::create_dir_all(&download_dir)
             .map_err(|e| format!("failed to create download dir: {e}"))?;
+        // 临时文件放在缓存目录的 tmp 子目录：上传中的大文件不会出现在接收目录里，
+        // 传输中断残留的 .part 也不会污染用户保存目录。
+        let tmp_dir = cache_dir.join("tmp");
+        fs::create_dir_all(&tmp_dir).map_err(|e| format!("failed to create cache dir: {e}"))?;
 
         let clean_name = sanitize_filename(original_name);
         let id = generate_id("file");
-        let part_path = self.download_dir.join(format!(".{id}.part"));
+        let part_path = tmp_dir.join(format!(".{id}.part"));
 
         let mut file =
             File::create(&part_path).map_err(|e| format!("failed to create temp file: {e}"))?;
@@ -368,12 +479,11 @@ impl Storage {
                 break;
             }
             total_written = total_written.saturating_add(n as u64);
-            if total_written > self.max_file_bytes {
+            if total_written > max_file_bytes {
                 drop(file);
                 let _ = fs::remove_file(&part_path);
                 return Err(format!(
-                    "upload stream exceeded max file size {}",
-                    self.max_file_bytes
+                    "upload stream exceeded max file size {max_file_bytes}"
                 ));
             }
             if let Err(e) = file.write_all(&buf[..n]) {
@@ -404,10 +514,14 @@ impl Storage {
         }
 
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let (saved_name, final_path) = unique_path(&self.download_dir, &clean_name);
-        if let Err(e) = fs::rename(&part_path, &final_path) {
+        let (saved_name, final_path) = unique_path(&download_dir, &clean_name);
+        // 缓存目录与保存目录可能在不同磁盘：rename 失败时退回复制 + 删除临时文件
+        if let Err(rename_err) = fs::rename(&part_path, &final_path) {
+            if fs::copy(&part_path, &final_path).is_err() {
+                let _ = fs::remove_file(&part_path);
+                return Err(format!("failed to finalize file: {rename_err}"));
+            }
             let _ = fs::remove_file(&part_path);
-            return Err(format!("failed to finalize file: {e}"));
         }
 
         let meta = FileMeta {
@@ -601,7 +715,7 @@ mod tests {
     #[test]
     fn save_stream_sha256_success_and_failure_cleanup() {
         let dir = make_temp_dir("stream");
-        let storage = Storage::new(dir.clone(), 10, 1024 * 1024);
+        let storage = Storage::new(dir.clone(), dir.join("cache"), 10, 1024 * 1024);
         let payload = b"hello landrop streaming payload!".to_vec();
         let digest = sha256_hex(&payload);
 
@@ -651,7 +765,7 @@ mod tests {
     #[test]
     fn save_stream_size_limit_enforcement() {
         let dir = make_temp_dir("limit");
-        let storage = Storage::new(dir.clone(), 10, 10);
+        let storage = Storage::new(dir.clone(), dir.join("cache"), 10, 10);
 
         // 声明长度超限
         let mut r1 = Cursor::new(b"12345".to_vec());
@@ -672,7 +786,7 @@ mod tests {
     #[test]
     fn messages_ring_cap_and_latest_clipboard() {
         let dir = make_temp_dir("msg");
-        let storage = Storage::new(dir.clone(), 3, 1024);
+        let storage = Storage::new(dir.clone(), dir.join("cache"), 3, 1024);
 
         assert!(storage.get_latest_clipboard().is_none());
 
@@ -701,7 +815,7 @@ mod tests {
     #[test]
     fn clipboard_history_is_capped_independently_of_text_messages() {
         let dir = make_temp_dir("clipcap");
-        let storage = Storage::new(dir.clone(), 300, 1024);
+        let storage = Storage::new(dir.clone(), dir.join("cache"), 300, 1024);
         for i in 0..40 {
             storage.add_message(make_msg(
                 &format!("c{i}"),
@@ -728,7 +842,7 @@ mod tests {
     #[test]
     fn delete_file_index_and_disk() {
         let dir = make_temp_dir("delete");
-        let storage = Storage::new(dir.clone(), 10, 1024);
+        let storage = Storage::new(dir.clone(), dir.join("cache"), 10, 1024);
 
         let mut r1 = Cursor::new(b"keep on disk".to_vec());
         let m1 = storage
@@ -758,7 +872,7 @@ mod tests {
     #[test]
     fn delete_message_returns_removed_and_falls_back_latest_clipboard() {
         let dir = make_temp_dir("delmsg");
-        let storage = Storage::new(dir.clone(), 10, 1024);
+        let storage = Storage::new(dir.clone(), dir.join("cache"), 10, 1024);
         storage.add_message(make_msg("m1", "text", "hello", 1));
         storage.add_message(make_msg("c1", "clipboard", "first", 2));
         storage.add_message(make_msg("c2", "clipboard", "second", 3));
@@ -776,7 +890,7 @@ mod tests {
     #[test]
     fn clear_messages_scopes_by_conversation_and_keeps_other_peers() {
         let dir = make_temp_dir("clearmsg");
-        let storage = Storage::new(dir.clone(), 20, 1024);
+        let storage = Storage::new(dir.clone(), dir.join("cache"), 20, 1024);
 
         // 群聊
         storage.add_message(make_msg("g1", "text", "group hello", 1));
@@ -809,6 +923,80 @@ mod tests {
         let ids: Vec<String> = storage.list_messages().into_iter().map(|m| m.id).collect();
         assert_eq!(ids, vec!["pb1".to_string()]);
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn runtime_changes_to_dirs_and_limits_take_effect() {
+        let dir = make_temp_dir("runtime");
+        let dl1 = dir.join("dl1");
+        let dl2 = dir.join("dl2");
+        let cache1 = dir.join("cache1");
+        let cache2 = dir.join("cache2");
+        let storage = Storage::new(dl1.clone(), cache1.clone(), 10, 1024);
+
+        let mut r = Cursor::new(b"one".to_vec());
+        let m1 = storage
+            .save_stream("one.txt", 3, &mut r, "n1", "N1", "", None)
+            .unwrap();
+        assert!(dl1.join("one.txt").exists());
+        assert!(!has_part_files(&cache1.join("tmp")));
+        assert!(!has_part_files(&dl1));
+
+        // 切换保存目录与缓存目录后，新上传落到新目录，旧文件仍可访问/删除
+        storage.set_download_dir(dl2.clone()).unwrap();
+        storage.set_cache_dir(cache2.clone()).unwrap();
+        assert_eq!(storage.download_dir(), dl2);
+        assert_eq!(storage.cache_dir(), cache2);
+        let mut r2 = Cursor::new(b"two".to_vec());
+        let _m2 = storage
+            .save_stream("two.txt", 3, &mut r2, "n1", "N1", "", None)
+            .unwrap();
+        assert!(dl2.join("two.txt").exists());
+        assert!(!dl1.join("two.txt").exists());
+        assert!(!has_part_files(&cache2.join("tmp")));
+        let (_, p1) = storage.get_file(&m1.id).unwrap();
+        assert!(p1.exists());
+        assert!(storage.delete_file(&m1.id, true).unwrap());
+        assert!(!p1.exists());
+
+        // 运行时收紧单文件上限：新上传被拒绝
+        storage.set_max_file_bytes(2);
+        assert_eq!(storage.max_file_bytes(), 2);
+        let mut r3 = Cursor::new(b"three".to_vec());
+        assert!(storage
+            .save_stream("big.txt", 5, &mut r3, "n1", "N1", "", None)
+            .is_err());
+
+        // 运行时收紧消息条数：立即裁剪并保留最新
+        for i in 0..6 {
+            storage.add_message(make_msg(&format!("m{i}"), "text", "hi", i as u64));
+        }
+        storage.set_max_messages(2);
+        let ids: Vec<String> = storage.list_messages().into_iter().map(|m| m.id).collect();
+        assert_eq!(ids, vec!["m4".to_string(), "m5".to_string()]);
+        assert_eq!(storage.max_messages(), 2);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn history_total_bytes_is_capped_even_below_message_count_limit() {
+        let dir = make_temp_dir("bytecap");
+        let storage = Storage::new(dir.clone(), dir.join("cache"), 100, 1024 * 1024 * 64);
+        for i in 0..12 {
+            storage.add_message(make_msg(
+                &format!("b{i}"),
+                "text",
+                &"x".repeat(1024 * 1024),
+                i as u64,
+            ));
+        }
+        let list = storage.list_messages();
+        let total: usize = list.iter().map(|m| m.content.len()).sum();
+        assert!(total <= MAX_HISTORY_BYTES, "total bytes {total}");
+        assert!(!list.is_empty());
+        assert_eq!(list.last().unwrap().id, "b11");
         let _ = fs::remove_dir_all(&dir);
     }
 }
