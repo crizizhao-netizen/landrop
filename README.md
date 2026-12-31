@@ -351,3 +351,9 @@ netsh advfirewall firewall add rule name="LanDrop UDP" dir=in action=allow proto
 - 消息与文件索引保存在内存中（重启后历史清空，已落盘的接收文件仍保留在接收目录）；
 - `landropw.exe` 默认最小化到**系统托盘**（单实例 + 托盘图标 + 右键退出）；开机自启仍可用「启动」文件夹快捷方式实现；
 - 诊断日志只保留最近约 512 KB（`<data_dir>/landrop.log`），不记录聊天内容与文件内容。
+
+---
+
+## 作者
+
+- [@crizizhao-netizen](https://github.com/crizizhao-netizen)
