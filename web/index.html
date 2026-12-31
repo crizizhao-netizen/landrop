@@ -1,0 +1,175 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="color-scheme" content="light">
+  <title>LanDrop</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0' stop-color='%234f8dff'/%3E%3Cstop offset='1' stop-color='%232f6bff'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='32' height='32' rx='9' fill='url(%23g)'/%3E%3Cpath d='M9.5 20.5 20.5 11.5M13 11.5h7.5V19' stroke='%23fff' stroke-width='2.6' stroke-linecap='round' stroke-linejoin='round' fill='none'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <div class="app" id="app">
+
+    <!-- ================= 左侧栏：本机信息 + 会话列表 ================= -->
+    <aside class="sidebar">
+      <div class="me">
+        <div class="avatar avatar-me" id="me-avatar" aria-hidden="true"><span>L</span></div>
+        <div class="me-info">
+          <div class="me-name" id="local-device-name">加载中…</div>
+          <button type="button" class="lan-chip" id="lan-url-chip" title="点击复制局域网访问地址">
+            <svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M5 12.5a7 7 0 0 1 12-4.9"></path><path d="M19 11.5a7 7 0 0 1-12 4.9"></path>
+              <circle cx="12" cy="12" r="1.6" fill="currentColor" stroke="none"></circle>
+            </svg>
+            <span class="mono" id="lan-url-text">--</span>
+          </button>
+        </div>
+        <span class="sse-chip" id="sse-status-chip" title="实时连接状态">
+          <i class="dot connecting" id="sse-dot"></i>
+          <span id="sse-status-text">连接中</span>
+        </span>
+      </div>
+
+      <div class="side-head">
+        <span class="side-title">会话</span>
+        <span class="count-badge" id="peer-count-badge" title="在线设备 / 已知设备">0</span>
+        <span class="spacer"></span>
+        <button type="button" class="icon-btn" id="toggle-manual-peer-btn" title="手动添加设备" aria-expanded="false">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><path d="M12 5v14M5 12h14"></path></svg>
+        </button>
+        <button type="button" class="icon-btn" id="refresh-peers-btn" title="刷新设备列表">
+          <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M20 11a8 8 0 0 0-13.7-4.7L4 8.5"></path><path d="M4 4v4.5h4.5"></path>
+            <path d="M4 13a8 8 0 0 0 13.7 4.7L20 15.5"></path><path d="M20 20v-4.5h-4.5"></path>
+          </svg>
+        </button>
+        <button type="button" class="icon-btn danger hidden" id="exit-app-btn" title="退出程序（停止本机服务）">
+          <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M12 4v8"></path><path d="M7.6 6.9a7.5 7.5 0 1 0 8.8 0"></path>
+          </svg>
+        </button>
+      </div>
+
+      <form class="peer-form hidden" id="manual-peer-form" autocomplete="off">
+        <div class="peer-form-row">
+          <input type="text" id="manual-peer-ip" placeholder="对方 IP，如 192.168.1.25" required>
+          <input type="number" id="manual-peer-port" placeholder="端口" min="1" max="65535" value="18080" required>
+        </div>
+        <div class="peer-form-actions">
+          <button type="button" class="mini-btn" id="cancel-manual-peer-btn">取消</button>
+          <button type="submit" class="mini-btn primary" id="submit-manual-peer-btn">连接</button>
+        </div>
+        <p class="peer-form-tip">广播被拦截或跨网段时使用；对方需已启动 LanDrop。</p>
+      </form>
+
+      <div class="conv-list" id="conv-list" role="listbox" aria-label="会话列表"></div>
+
+      <div class="side-foot">
+        <div class="foot-row">
+          <label class="switch" title="开启后，本机复制文字会自动同步到局域网在线设备">
+            <input type="checkbox" id="clipboard-toggle">
+            <span class="track" aria-hidden="true"><span class="thumb"></span></span>
+            <span class="switch-text">自动同步剪贴板</span>
+          </label>
+          <button type="button" class="mini-btn" id="push-clipboard-btn" title="把本机剪贴板推送到当前会话">推送</button>
+        </div>
+        <div class="foot-hint">支持拖拽文件到聊天区发送 · 纯局域网运行</div>
+      </div>
+    </aside>
+
+    <!-- ================= 右侧：聊天区 ================= -->
+    <main class="chat" id="chat-panel">
+      <header class="chat-head">
+        <div class="avatar avatar-head" id="chat-avatar" aria-hidden="true">群</div>
+        <div class="chat-head-text">
+          <div class="chat-title" id="chat-title">局域网群聊</div>
+          <div class="chat-subtitle" id="chat-subtitle">正在连接…</div>
+        </div>
+        <div class="chat-head-actions">
+          <button type="button" class="soft-btn" id="send-file-btn" title="选择文件发送到当前会话">
+            <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M21 11.5 12.6 20a5 5 0 0 1-7-7l8.2-8.2a3.3 3.3 0 0 1 4.7 4.7l-8.2 8.2a1.7 1.7 0 0 1-2.4-2.4l7.6-7.6"></path>
+            </svg>
+            <span>发送文件</span>
+          </button>
+        </div>
+      </header>
+
+      <div class="feed" id="messages-feed" aria-live="polite"></div>
+
+      <footer class="composer">
+        <div class="composer-tools">
+          <button type="button" class="tool-btn" id="attach-btn" title="发送文件">
+            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <rect x="3" y="5" width="18" height="14" rx="3"></rect><path d="m4 16 5-4.5 4 3.5 3-2.5 4 3.5"></path>
+            </svg>
+            <span>文件</span>
+          </button>
+          <span class="composer-hint" id="composer-hint">Enter 发送 · Shift+Enter 换行 · 可拖拽文件</span>
+          <span class="char-count" id="message-char-count">0</span>
+        </div>
+        <div class="composer-row">
+          <textarea id="message-input" rows="1" placeholder="发消息到 局域网群聊…" spellcheck="false"></textarea>
+          <button type="button" class="send-btn" id="send-message-btn" title="发送 (Enter)">
+            <span>发送</span>
+            <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M4.5 12 20 4.5 15.5 20l-4-6.5L4.5 12Z"></path>
+            </svg>
+          </button>
+        </div>
+      </footer>
+
+      <div class="drop-overlay" id="drop-overlay" aria-hidden="true">
+        <div class="drop-box">
+          <svg viewBox="0 0 24 24" width="34" height="34" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M12 16V4"></path><path d="m7 9 5-5 5 5"></path>
+            <path d="M4 16v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"></path>
+          </svg>
+          <strong>松开鼠标，发送文件</strong>
+          <span id="drop-hint">将发送到：局域网群聊</span>
+        </div>
+      </div>
+    </main>
+  </div>
+
+  <input type="file" id="file-input" multiple hidden>
+
+  <!-- 配对 PIN 弹窗 -->
+  <div class="modal hidden" id="auth-modal" role="dialog" aria-modal="true" aria-labelledby="auth-modal-title">
+    <div class="modal-card">
+      <div class="modal-icon" aria-hidden="true">
+        <svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+          <rect x="4" y="10.5" width="16" height="10" rx="2.5"></rect>
+          <path d="M8 10.5V8a4 4 0 0 1 8 0v2.5"></path>
+          <circle cx="12" cy="15.5" r="1.3" fill="currentColor" stroke="none"></circle>
+        </svg>
+      </div>
+      <h2 id="auth-modal-title">输入配对 PIN</h2>
+      <p class="modal-desc">此设备开启了 PIN 保护，请输入它控制台里显示的 6 位配对码。</p>
+      <form id="auth-form" autocomplete="off">
+        <input id="pin-input" type="password" inputmode="numeric" maxlength="12" placeholder="••••••" autocomplete="off">
+        <div class="auth-error hidden" id="auth-error"></div>
+        <button class="primary-btn" id="auth-submit-btn" type="submit">进入</button>
+      </form>
+    </div>
+  </div>
+
+  <div class="toast-container" id="toast-container" aria-live="polite"></div>
+
+  <!-- 退出程序后的提示层 -->
+  <div class="modal hidden" id="exit-overlay" role="dialog" aria-modal="true" aria-labelledby="exit-overlay-title">
+    <div class="modal-card">
+      <div class="modal-icon" aria-hidden="true">
+        <svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M12 4v8"></path><path d="M7.6 6.9a7.5 7.5 0 1 0 8.8 0"></path>
+        </svg>
+      </div>
+      <h2 id="exit-overlay-title">LanDrop 已退出</h2>
+      <p class="modal-desc" id="exit-overlay-desc">本机服务已停止，其它设备将无法访问本机。现在可以关闭此窗口，再次启动程序即可恢复。</p>
+    </div>
+  </div>
+
+  <script src="/app.js" defer></script>
+</body>
+</html>

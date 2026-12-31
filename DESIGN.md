@@ -1,0 +1,388 @@
+# 局域网免登录剪贴板与文件快传工具（LanDrop）设计方案
+
+## 1. 需求理解与核心结论
+
+针对"同一局域网内多台电脑复制、粘贴、传文件仍依赖 U 盘"的痛点，本方案设计一款**免注册、免登录、开箱即用、支持多端互通**的局域网快传工具。
+
+> [!TIP]
+> **关于"发送文字是不是更快速便捷"的结论：**
+> **是的。** 实际高频办公/开发场景中，约 80% 的跨机交互是短文本（链接、命令、账号配置、代码片段、报错信息）和截图，剩余 20% 才是大文件。因此本方案采用 **「实时剪贴板同步 + 快捷文字消息 + 流式文件/文件夹传输」三位一体** 的设计：
+> - **最轻路径（文字）**：在一台电脑 `Ctrl+C`，另一台电脑直接 `Ctrl+V`（可选自动同步 / 一键推送），零操作延迟。
+> - **最稳路径（工作台）**：任意一台设备打开浏览器访问 `http://<主机IP>:18080`，即可发文字、拖文件、看历史记录、复制回剪贴板，**甚至不需要在对方电脑上安装程序**。
+
+---
+
+## 2. 本机环境评估与技术选型
+
+经检查当前开发环境，本机已具备：
+- **Rust 工具链**：`rustc 1.101.0` / `cargo 1.101.0`
+- **.NET**：`dotnet.exe`
+- **Git**：`git 2.53.0`
+- 未安装 Node.js / Go；系统 `python.exe` 为占位存根。
+
+### 推荐技术栈：**Rust 单可执行文件 + 内嵌 Web 工作台**
+| 维度 | 选型 | 理由 |
+| :--- | :--- | :--- |
+| 开发语言 | **Rust (`edition = 2021`)** | 本机原生可用；编译为单一 `.exe`，拷到任意 Windows 电脑双击即用，**零运行时依赖** |
+| 依赖策略 | **优先零外部依赖（纯 `std` + Win32 FFI）** | 避免离线/受限网络拉取上百个 Crate，编译极快、体积小（~1–2 MB）、安全可控、易于审计 |
+| 前端界面 | **内嵌原生 HTML5 / CSS3 / Vanilla JS** | 直接打包进二进制；无 Node/构建链负担；支持拖拽上传、剪贴板 API、暗色/亮色适配、移动端兼容 |
+| 实时推送 | **HTTP/1.1 + SSE（Server-Sent Events）** | 相比 WebSocket 在纯 `std` 下实现更简洁、断线自动重连、代理与防火墙兼容性更好 |
+| 局域网发现 | **UDP 广播心跳（端口 `18081`）+ 手动 IP 兜底** | 零配置自动发现同网段在线设备，无需 DNS/mDNS 依赖 |
+| 剪贴板桥接 | **Windows Win32 API (`user32.dll` / `kernel32.dll`)** | 原生监听与读写系统剪贴板文本（`CF_UNICODETEXT`），后台低开销轮询（`GetClipboardSequenceNumber`） |
+
+> [!NOTE]
+> 如果你后续希望打包成带独立托盘图标和原生窗口的桌面软件，可在此核心引擎之上无痛增加一层 Tauri/Win32 托盘壳，核心协议与服务模块完全复用。
+
+---
+
+## 3. 系统总体架构
+
+采用**去中心化对等（P2P / 每节点兼顾 Server + Client）**架构：每台运行程序的电脑既是服务端也是客户端，无中心服务器、无账号体系。
+
+```mermaid
+flowchart TB
+    subgraph NodeA["电脑 A (LanDrop 节点)"]
+        UI_A["内嵌 Web 工作台\n(浏览器访问)"]
+        CLIP_A["剪贴板桥接\n(Win32 API)"]
+        API_A["HTTP / SSE 服务\n(:18080)"]
+        CORE_A["核心调度引擎\n(消息/文件/防回环)"]
+        DISC_A["UDP 自动发现\n(:18081)"]
+        STORE_A["本地存储\n(历史记录 / 下载目录)"]
+    end
+
+    subgraph NodeB["电脑 B (LanDrop 节点)"]
+        API_B["HTTP / SSE 服务\n(:18080)"]
+        CORE_B["核心调度引擎"]
+        DISC_B["UDP 自动发现\n(:18081)"]
+        CLIP_B["剪贴板桥接"]
+    end
+
+    subgraph BrowserC["手机/其他电脑 C (免安装)"]
+        WEB_C["浏览器直接打开\nhttp://IP-A:18080"]
+    end
+
+    UI_A <-->|"REST + SSE"| API_A
+    WEB_C <-->|"REST + SSE"| API_A
+    API_A <--> CORE_A
+    CLIP_A <-->|"监听/写入"| CORE_A
+    CORE_A <--> STORE_A
+    DISC_A <-->|"UDP 广播心跳"| DISC_B
+    CORE_A <-->|"HTTP 直传\n(文本/分块文件)"| API_B
+    API_B <--> CORE_B
+    CORE_B <--> CLIP_B
+```
+
+---
+
+## 4. 核心功能与工程规范设计
+
+### 4.1 免登录与安全信任模型（实用且安全）
+不搞注册/密码登录，但也不能让同网段陌生人随意往你电脑写文件。设计 **两档模式**（通过配置文件或启动参数切换）：
+
+1. **快速直连模式（`open`，默认家庭/小团队内网）**
+   - 启动即生成随机 `device_id`（UUID 风格）与默认设备名（主机名）。
+   - 同局域网内节点通过共享 **群组口令（`room_code`，默认 `default`）** 自动互认，无需手动登录。
+2. **配对口令模式（`paired`，推荐办公室/公共 Wi-Fi）**
+   - 节点启动时要求设置或自动生成 **6 位数字 PIN**，所有写操作 API 与 SSE 连接需携带 `X-LanDrop-Token`（或 URL `?token=` 供浏览器首次进入后写入 `HttpOnly` Cookie）。
+   - 令牌比对使用常量时间比较，避免时序侧信道。
+
+### 4.2 自动发现协议（UDP 广播）
+- 默认端口：`18081`（可通过配置修改）
+- 心跳周期：每 `3s` 发送一次 JSON 报文至 `255.255.255.255:18081`（同时支持各子网定向广播地址）；`12s` 未收到心跳则标记为离线。
+- 报文格式（单包控制在 512 字节以内，避免 UDP 分片）：
+```json
+{
+  "proto": "landrop/1",
+  "device_id": "a1b2c3d4-...",
+  "name": "OFFICE-PC-01",
+  "http_port": 18080,
+  "room_code": "default",
+  "version": "0.1.0",
+  "ts": 1798620917
+}
+```
+
+### 4.3 剪贴板同步与防死循环（核心痛点）
+两台或多台电脑互相监听剪贴板极易引发「A 复制 → 推给 B → B 写入触发监听 → 推回 A」的无限循环。本方案采用三重防护：
+1. **内容指纹去重**：计算剪贴板文本的 `FNV-1a / SHA-256` 哈希（此处使用纯 Rust 实现的 **SHA-256**），记录 `last_applied_hash`。
+2. **来源标识与短窗口抑制**：写入系统剪贴板前先登记该哈希并记录 `suppress_until = now + 800ms`，轮询检测到相同哈希直接丢弃。
+3. **开关可控**：支持「自动同步剪贴板 / 仅手动推送」一键切换，且单条剪贴板文本上限默认 `1 MB`（超长文本自动提示改用文件传输）。
+
+### 4.4 文件传输规范
+- **流式传输**：采用 `Content-Length` + 流式读写（64 KB 缓冲区），严禁将整个大文件一次性读入内存，支持 GB 级文件低内存传输。
+- **完整性校验**：传输完成后对比 **SHA-256** 校验和，校验通过才将 `.part` 临时文件原子重命名为最终文件。
+- **安全防护**：
+  - **防路径穿越**：对上传文件名执行严格清洗（剥离目录分隔符 `\` `/`、`..`、控制字符、Windows 保留名如 `CON`/`NUL`/`COM1`）。
+  - **防覆盖**：目标文件已存在时自动追加序号 `report (1).pdf`。
+  - **大小限制**：默认单文件上限 `2 GB`（可配置）。
+  - **XSS 防护**：Web 端展示历史文字与文件名时一律使用 `textContent`，禁止拼装 `innerHTML`。
+
+### 4.5 HTTP / SSE API 接口契约
+| 方法 | 路径 | 说明 |
+| :--- | :--- | :--- |
+| `GET` | `/` | 返回内嵌 Web 工作台页面 |
+| `GET` | `/api/health` | 健康检查与本机节点信息 |
+| `GET` | `/api/peers` | 获取当前局域网发现的在线设备列表 |
+| `POST` | `/api/peers/manual` | 手动添加目标 IP:Port（跨网段/广播被拦截时兜底） |
+| `GET` | `/api/messages` | 获取最近消息/剪贴板历史（默认保留 200 条） |
+| `POST` | `/api/messages` | 发送文字消息（可指定目标节点或广播给全部在线节点） |
+| `POST` | `/api/clipboard/push` | 将当前本机剪贴板推送到指定/全部节点 |
+| `GET` | `/api/clipboard/current` | 读取当前同步的最新剪贴板内容 |
+| `POST` | `/api/clipboard/toggle` | 开启/关闭自动剪贴板同步 |
+| `GET` | `/api/files` | 获取已接收与已共享文件列表 |
+| `POST` | `/api/files/upload` | 上传文件（支持 Header `X-Filename` / `X-Target-Peer` / Raw Stream） |
+| `GET` | `/api/files/{id}/download` | 下载指定文件（带 `Content-Disposition: attachment` 与 `X-Content-Type-Options: nosniff`） |
+| `DELETE` | `/api/files/{id}` | 删除文件记录（可选删除磁盘文件） |
+| `GET` | `/api/events` | SSE 实时事件流（推送 `peer_update`、`message`、`clipboard`、`file_ready`、`config_change`） |
+
+---
+
+## 5. 项目目录结构（模块化，便于并行开发）
+
+项目根目录：`landrop/`（以下路径均相对该目录）
+
+```text
+landrop/
+├── Cargo.toml                  # 根配置（纯 std，零外部依赖）
+├── README.md                   # 安装、使用、防火墙放行、命令行参数说明
+├── config.example.json         # 配置模板
+├── src/
+│   ├── main.rs                 # 程序入口、CLI 参数解析、模块装配、优雅退出
+│   ├── config.rs               # 配置加载/校验/默认值管理
+│   ├── protocol.rs             # 公共数据结构、JSON 序列化/反序列化、SHA-256、UUID 工具
+│   ├── discovery.rs            # UDP 广播自动发现、心跳、离线剔除、设备表管理
+│   ├── clipboard.rs            # Windows 剪贴板 Win32 桥接 + 跨平台 Mock + 防回环逻辑
+│   ├── storage.rs              # 消息历史环形缓冲、文件索引、安全文件名清洗、原子落盘
+│   ├── transfer.rs             # 节点间 HTTP 客户端（主动推送文字/剪贴板/文件到对端）
+│   ├── server.rs               # HTTP/1.1 服务端、路由分发、流式上传下载、SSE 广播总线
+│   └── web.rs                  # 内嵌 Web 工作台资源导出（读取 web/index.html 等）
+├── web/
+│   ├── index.html              # 单页工作台（设备列表、实时文字聊天/快传、文件拖拽、历史记录）
+│   ├── styles.css              # 现代简洁响应式样式（支持深浅色自适应）
+│   └── app.js                  # 交互逻辑（SSE 订阅、一键复制、拖拽上传、进度条、通知）
+└── tests/
+    └── integration_tests.rs    # 双节点回环集成测试（发现、文字推送、文件 SHA-256、安全校验）
+```
+
+---
+
+## 6. 多 Subagent 并行开发分工计划
+
+为保证**无文件冲突、接口先锁定、并行高效开发**，按以下 3 个阶段推进：
+
+### 阶段 1：契约锁定（主 Agent 先行建立骨架）
+- 初始化 `Cargo.toml` 项目骨架。
+- 编写 `src/protocol.rs`、`src/config.rs` 与模块签名桩（Stub），**锁定所有公共类型、JSON 协议字段和 Trait/函数签名**。
+
+### 阶段 2：并行模块开发（5 个 Subagent 同时开工）
+| Subagent 角色 | 独占负责文件 | 核心交付物 |
+| :--- | :--- | :--- |
+| **Core & Crypto 工程师** | `src/protocol.rs`, `src/config.rs`, `src/storage.rs` | 零依赖 JSON 解析/序列化、SHA-256、配置管理、消息环形存储、文件安全清洗与 `.part` 原子写入 |
+| **Network Discovery 工程师** | `src/discovery.rs`, `src/transfer.rs` | UDP 广播发现与心跳线程、离线淘汰、向对端节点推送文本/剪贴板/流式文件的 HTTP 客户端 |
+| **Clipboard 工程师** | `src/clipboard.rs` | Windows Win32 剪贴板监听与写入（`CF_UNICODETEXT`）、三重防回环机制、Mock 后端供测试使用 |
+| **HTTP/SSE Server 工程师** | `src/server.rs`, `src/web.rs` | 多线程 HTTP/1.1 服务端、全部 REST API、SSE 事件总线、鉴权 Token 校验、流式上传下载与安全响应头 |
+| **Frontend UI 工程师** | `web/index.html`, `web/styles.css`, `web/app.js` | 简洁易用的局域网快传工作台（在线设备、文字快发与一键复制、拖拽传文件与进度显示、剪贴板自动同步开关、移动端适配） |
+
+### 阶段 3：主 Agent 集成、编译与验证
+- 汇总装配 `src/main.rs`、编写 `README.md` 与 `tests/integration_tests.rs`。
+- 执行 `cargo test` 验证单元与多节点回环集成测试（模拟 Node A ↔ Node B 自动发现、消息同步、大文件 SHA-256 校验、路径穿越拦截、防回环测试）。
+- 执行 `cargo build --release` 产出单文件可执行程序 `landrop.exe`，并给出实际运行验证步骤。
+
+---
+
+## 7. 待你确认的关键选项
+
+确认以下几点后，我立即创建项目并拉起 5 个 Subagent 并行开发：
+
+1. **开发方案**：是否同意采用 **Rust 零外部依赖单文件方案**（无需联网拉包、编译快、可直接打包 `landrop.exe` 分发给局域网其他 Windows 电脑）？
+2. **默认安全模式**：默认启用 **快速直连模式（`open`，同组口令互信，免填码）**，还是 **6 位 PIN 配对模式（`paired`，更适合公共/办公 Wi-Fi）**？（两种模式都会实现，仅区别默认值）
+3. **默认剪贴板行为**：启动后默认 **开启自动剪贴板同步**，还是默认 **关闭（仅手动点击推送 / 在网页发送）**？
+4. **默认监听端口**：HTTP `18080`、UDP 发现 `18081` 是否合适？
+
+---
+
+## 8. 实施状态（落地结果）
+
+> 本节记录方案落地后的实际状态，供后续维护对照。
+
+### 8.1 交付物
+| 项目 | 状态 |
+| :--- | :--- |
+| 模块实现（`src/` 8 个模块 + `lib.rs` + `main.rs`） | 已完成，`cargo check` 零警告 |
+| 内嵌 Web 工作台（`web/` 三文件，`include_str!` 打进 exe） | 已完成 |
+| 单元测试 | 28 个全部通过 |
+| 集成测试（`tests/integration_tests.rs`，双节点真实 HTTP 回环） | 13 个全部通过 |
+| 发布产物 | `dist/landrop.exe`（约 600 KB 单文件，release + LTO + strip） |
+| 双进程实机联调 | 通过：手动登记节点 → 中文文字消息送达 → 5 MB 文件中继（SHA-256 一致、中文文件名保留）→ 下载头/删除清理正常 |
+
+### 8.2 相对设计稿的落地调整
+1. **新增 `src/lib.rs`**：原设计为纯 bin crate，为使集成测试可复用模块，拆出 lib 目标，`main.rs` 通过 `landrop::*` 引用。
+2. **新增 `protocol::local_ipv4_addrs()`**：纯 std（UDP connect 取默认出口网卡地址 + 主机名解析回退），用于启动横幅打印局域网地址与 `/api/health` 的 `lan_url` / `lan_urls` 字段。
+3. **`/api/health` 增加 `lan_url` / `lan_urls`**：让工作台展示"其它设备应访问的地址"，而非当前浏览器地址栏（可能是 127.0.0.1）。
+4. **前后端事件名对齐**：服务端实际发布 `peer_update` / `peers` / `message` / `clipboard` / `file_ready` / `file_deleted` / `config_change`；前端补齐对 `file_ready`、`config_change` 的订阅，并兼容响应 `{ok, message:{...}}` 的包裹结构与 `queued_peers` 提示。
+5. **`probe_peer_health` 兼容 `device_name`**：`/api/health` 字段为 `device_name`，探测逻辑原先只读 `name`，已兼容两者，使手动添加节点能显示对端真实名称。
+6. **`/api/peers/manual` 端口字段兼容**：同时接受 `http_port` 与 `port`。
+7. **Windows 优雅退出**：通过 `SetConsoleCtrlHandler`（kernel32 FFI）响应 Ctrl+C / 关闭控制台，置位后等待 HTTP、发现、剪贴板线程收尾。
+8. **UDP 发现降级策略**：绑定失败（端口被占用/被策略禁用）不退出，打印警告并降级为「手动添加节点」模式继续提供 HTTP 服务。
+9. **剪贴板推送循环位于 `main.rs`**：250 ms 轮询 `ClipboardBridge::poll_local_change()` → 入历史 + 发 `message`/`clipboard` SSE → 异步推送到全部在线节点（不阻塞轮询）。
+
+### 8.3 未纳入本期（后续可扩展）
+- 图片/富文本/文件路径型剪贴板内容同步（当前仅 `CF_UNICODETEXT` 纯文本）；
+- 文件夹打包传输、断点续传、传输限速；
+- 系统托盘 / 原生窗口 / 开机自启（可在现有核心之上加一层壳，核心模块零改动复用）；
+- 节点间 PIN 不同的自动协商（当前 `paired` 模式要求各节点 PIN 一致）。
+
+---
+
+## 9. 桌面聊天界面升级（QQ 风格工作台）
+
+> 目标：把「浏览器里的功能页」升级为「双击即用的桌面聊天软件体验」——独立窗口、像 QQ 一样的会话列表与气泡聊天，可直接发文字、发文件。
+
+### 9.1 方案选型
+
+| 方案 | 结论 | 原因 |
+| :--- | :--- | :--- |
+| 引入 WebView2 / wry / tao 等原生窗口库 | 不采用 | 破坏「零第三方依赖、单文件、离线可编译」约束，需要新增 crate 与构建链 |
+| Electron / Tauri | 不采用 | 体积与依赖过重，且需 Node 工具链 |
+| **系统 Edge / Chrome 应用模式（`--app`）** | **采用** | 零依赖、零额外运行时；窗口无地址栏/无标签栏/独立任务栏图标与标题；`--user-data-dir` 指定独立 profile（`data/ui-profile`），不影响用户浏览器且不受扩展干扰；未找到浏览器时回退默认浏览器 |
+
+### 9.2 窗口启动（`main.rs`）
+
+- 新增配置项 `open_window: bool`（配置键 `open_window`，CLI `--window` / `--no-window`，默认 `true`）。
+- 启动流程在打印横幅之后调用 `launch_app_window(cfg)`：
+  1. 按 `LANDROP_BROWSER` 环境变量 → `ProgramFiles(x86)` / `ProgramFiles` / `LOCALAPPDATA` 下的 `Microsoft\Edge\Application\msedge.exe`、`Google\Chrome\Application\chrome.exe` 顺序查找；
+  2. 以 `--app=http://127.0.0.1:<port>/ --user-data-dir=<data_dir>/ui-profile --window-size=1140,760 --no-first-run --no-default-browser-check` 启动，标准流全部 `null`，不阻塞主进程；
+  3. 启动失败或未找到浏览器时回退系统默认浏览器打开，并在控制台给出提示。
+- `paired` 模式下本地窗口 url 仍为 `http://127.0.0.1:<port>/`，由前端弹出 PIN 输入框（或由用户打开控制台打印的免输链接）。
+
+### 9.3 前端信息架构（`web/` 三文件整体重写）
+
+**布局**：左侧 304px 会话栏（本机信息 + 会话列表 + 剪贴板开关），右侧聊天区（头部 + 消息流 + 输入区 + 拖拽遮罩）；另有 PIN 弹窗、轻提示容器。全部图标为内联 SVG，无任何外部资源。
+
+**会话模型**：
+
+| 会话 ID | 含义 | 消息归属规则 | 文件归属规则 |
+| :--- | :--- | :--- | :--- |
+| `all` | 局域网群聊（广播 + 房间文件） | `to_id === 'all'` 或空 | 全部文件，但排除本机定向私发给某台设备的文件（凭 `fileTargets` 本地映射） |
+| `<peer.device_id>` | 与某台设备私聊 | 我发给它（`from_id=我, to_id=对端`）或它发给我（`from_id=对端, to_id∈{我, all}`） | 对端发来的文件（`from_id=对端`），或本机上传时目标为该设备的文件 |
+
+- `fileTargets`（`fileId -> peerId`）保存在 `localStorage`，页面刷新后定向文件仍归入对应私聊。
+- 文件是否"我发的"以 `from_id === 本机 device_id` 判定（服务端 `FileMeta.direction` 恒为 `"incoming"`，不作为归属依据）。
+
+**消息流**：时间分隔条（间隔 > 5 分钟 / 跨天显示 今天/昨天/日期）→ 气泡（自己右侧蓝渐变、对方左侧白底带头像+名字、`white-space: pre-wrap` 保留换行、点击复制）→ 剪贴板消息带「剪贴板」标签 → 文件卡片（扩展名色块图标、名称、发送者+大小+时间、下载/删除）→ 上传进度卡片（文件名、百分比、进度条、完成/失败状态）。
+
+**交互能力**：
+
+- 发送：`Enter` 发送 / `Shift+Enter` 换行（避开中文输入法组合键 `isComposing`/`keyCode 229`）；输入框自动增高（24–132 px）；字数统计（>5000 变色提示）；发送后清空并保持焦点。
+- 上传：按钮选文件（多选）或整窗拖拽（遮罩提示将发送到的会话）；`XMLHttpRequest` + `upload.onprogress` 驱动进度卡片；群聊带 `X-Target-Peer: all`（服务端 `resolve_target_peers("all")` 解析为全部在线节点并中继），私聊带对端 `device_id`；上传期间若原本在底部则自动跟随滚动。
+- 下载：`<a download>` 指向 `/api/files/{id}/download`（`paired` 模式自动附加 `?token=`）；删除前 `confirm` 二次确认，成功后同步移除磁盘文件与卡片。
+- 剪贴板：左下角开关 `POST /api/clipboard/toggle`，并订阅 `config_change` 与其他页面/节点保持同步；「推送」按钮 `POST /api/clipboard/push {to_id: 当前会话}`。
+- 手动添加设备：`+` 展开表单（IP + 端口，默认取本机端口），`POST /api/peers/manual`，成功后自动切到该设备私聊。
+- 未读与预览：会话项显示最近一条消息/文件名预览、时间、红色未读角标；切到该会话、或窗口重新获得焦点/变为可见时清零。
+- 鉴权：`paired` 模式弹 PIN 弹窗；校验通过后把 PIN 存入 `localStorage`，`api()` 自动加 `X-Landrop-Token`，`EventSource` 用 `?token=`；支持 `?token=` 免输链接与 `?conv=<device_id>` 直达某个会话。
+- SSE：订阅 `message` / `peers` / `peer_update` / `file_ready` / `file_deleted` / `config_change`（不再单独订阅 `clipboard`，避免同一条剪贴板消息渲染两次）；断开后 2.5 s 重连，重连前先探测 token 是否有效（避免无效凭据无限重连），重连成功后全量刷新快照。
+- 状态展示：左上角实时通道状态（已连接 / 连接中 / 已断开）与局域网访问地址一键复制（来自 `/api/health` 的 `lan_url`）。
+- 兜底：每 20 s 静默刷新 `/api/peers`（SSE 异常时的在线状态兜底），每 30 s 刷新一次会话时间显示。
+- 运行时零异常：通过无头 Edge + CDP 跑通全流程并断言 `Runtime.exceptionThrown` 与 `console.error` 均为 0（过程中发现并修复了 `setSSE` 引用了错误的 DOM 缓存字段）。
+
+### 9.4 随 UI 升级修复的问题
+
+1. **手动添加设备时使用对端真实 `device_id`**：原实现固定生成 `manual_<ip>_<port>`，导致 IP 直连场景下私聊消息/文件的 `from_id`、`to_id` 与本机会话 ID 对不上（消息在会话里"消失"）。现在 `DiscoveryService::add_manual_peer_with_id()` 支持传入探测到的真实 ID，`POST /api/peers/manual` 先 `probe_peer_health()` 取 `device_id` 再登记，并清理同 `ip:port` 的旧占位条目；探测不到时才回退占位 ID。
+2. **文件归属判定**：改为 `from_id === 本机 ID`，修复自己的上传在界面上被当作"对方发来"的问题（服务端 `direction` 字段保持原样不改，避免破坏既有测试与协议）。
+3. **`feed` 滚动跟随**：新消息/新上传卡片在用户位于底部时自动滚到底部；上传进度刷新时保持贴底夹紧（避免进度卡片被输入区遮挡）。
+4. **发送响应兼容**：`POST /api/messages` 与 `/api/clipboard/push` 的 `{ok, message, queued_peers}` 包裹结构在发送成功后先本地 `upsert`，SSE 到达时按 `id` 去重，并按 `queued_peers` 给出"推送到 N 台设备"的准确提示。
+5. **轻提示位置**：悬浮于聊天头部下方（`top: 66px`），不遮挡会话标题。
+
+### 9.5 验证结果
+
+| 验证项 | 结果 |
+| :--- | :--- |
+| `cargo test` | 28 单元 + 13 集成全部通过（新增手动节点真实 ID 与私聊往返断言、前端 DOM id 契约断言） |
+| `cargo build --release` | `dist/landrop.exe` 688,640 字节 |
+| `--window` 实际启动 | 进程命令行确认 Edge 以 `--app=http://127.0.0.1:18096/ --user-data-dir=<data>/ui-profile` 启动 |
+| 双节点联调（A/B/C 三个 dist 进程） | 群聊/私聊文字双向送达；群文件与定向文件落盘、SHA-256 校验通过；定向文件仅出现在对应私聊 |
+| 无头 Edge + CDP 自动化 | 页面加载、SSE `已连接`、会话列表/气泡/文件渲染、切私聊、输入发送（气泡 +1、输入框清空）、剪贴板推送、手动添加表单、UI 上传（进度卡片可见且在消息流内、B 端文件数 +1、成功提示"已发送 big.zip，推送至 1 台设备"）、群文件广播（A 群聊不含私聊文件）、PIN 弹窗（错误提示 + 正确进入 + 刷新免输）全部通过；运行时异常 0、控制台错误 0 |
+| 视觉检查 | 1080×720 截图与 1.4–1.5× 局部放大截图检查布局、气泡、文件卡片、上传卡片、弹窗，无溢出/裁切（实测 `document.scrollHeight === innerHeight === 760`） |
+
+### 9.6 本次未纳入（后续可扩展）
+
+- 私聊文件在接收端也会显示在群聊记录中（需给中继协议增加私聊标记头与 `FileMeta.to_id` 字段）；
+- 剪贴板图片 / 富文本同步、文件夹打包传输、断点续传与限速；
+- 消息与文件索引持久化（当前重启后历史清空，仅磁盘接收文件保留）；
+- 原生壳（WebView2 / 托盘图标 / 开机自启 / 全局快捷键唤起）。
+
+---
+
+## 10. 私聊文件隔离与无控制台启动（第二轮迭代）
+
+> 目标一：解决第 9 章遗留的「私聊文件在接收端也会出现在群聊记录」问题，在文件传输协议上增加私有标记。
+> 目标二：回应「启动必须有命令窗口吗」——不是必须的，提供无黑窗版本并在界面内提供优雅退出入口。
+
+### 10.1 私聊文件隔离（协议 / 后端 / 前端）
+
+**协议新增**
+- `FileMeta` 新增 `to_id: String`（`src/protocol.rs`），语义：**空字符串 = 群聊广播，非空 = 定向私聊接收方 device_id**；新增 `FileMeta::is_private()`。
+  - 发送端记录：目标对端 `device_id`（本机上传时 `X-Target-Peer` 为具体节点）；
+  - 接收端记录：经中继头 `X-Private-To` 传入的目标（即接收方自己的 `device_id`）；
+  - `to_json()` 输出 `"to_id"` 字段，`/api/files`、`/api/files/upload` 响应、SSE `file_ready` 全部携带。
+- `Storage::save_stream()` 新增 `to_id: &str` 参数，入库前经 `normalize_to_id()` 归一（`""`/`"all"` → 空，其余 trim 保留）。
+- `transfer::push_file_to_peer()` 新增 `private_to: Option<&str>` 参数；仅当目标非空且非 `all` 时附加 `X-Private-To: <percent_encode(id)>` 头（群聊广播不发送该头，保持报文最小化）。
+
+**服务端（`server.rs` `handle_file_upload`）**
+- 本机上传：`X-Target-Peer` 非 `all` 时 `to_id = target`，否则为空；
+- 中继接收（`X-LanDrop-Relay: 1`）：`to_id = percent_decode(X-Private-To)`；
+- 中继推送时同步透传 `private_to = saved_meta.is_private().then(to_id)`。
+
+**前端（`web/app.js`）**
+- `fileInConv()` 改为以 `f.to_id` 为第一依据：群聊会话只显示 `to_id` 为空的文件；私聊会话显示「我发且 `to_id === 会话ID`」与「对方发且 `from_id === 会话ID` 且 `to_id` 非空」的文件；旧数据（无 `to_id`）回退到 `localStorage.fileTargets` 兜底，保证升级后刷新不丢归属。
+- 顺手收紧 `msgInConv()`：私聊会话只接受 `to_id === 本机ID` 的对端消息（此前群消息也会镜像进私聊），使私聊记录与群聊记录彻底分离；
+- `onIncomingFile()`：定向私聊文件只计入对应私聊会话的未读，不再同时给群聊加未读。
+
+### 10.2 无控制台启动（`landropw.exe`）
+
+| 项 | 实现 |
+| :--- | :--- |
+| 入口拆分 | 原 `main.rs` 全部逻辑迁入库模块 `src/app.rs`（`start_cli` / `start_gui` / `run`）；`src/main.rs` 仅保留 `landrop::app::start_cli()` 薄包装；新增 `src/bin/landropw.rs`，`#![cfg_attr(windows, windows_subsystem = "windows")]`，调用 `landrop::app::start_gui()` |
+| 子系统 | `landrop.exe` = PE 子系统 3（Console）；`landropw.exe` = PE 子系统 2（GUI，双击无黑窗） |
+| 无控制台安全 | `app.rs` 所有输出去掉 `println!/eprintln!`，改为容错的 `emit()/emit_err()`（写失败静默忽略，避免无控制台时 panic）；GUI 模式下启动失败用 `MessageBoxW` 弹系统消息框 |
+| 界面退出 | `POST /api/shutdown`（仅接受**回环地址**请求，非回环返回 `403`）→ `runtime::request_shutdown()` 置位进程级退出标志 → 主循环 `app::run` 轮询后走统一收尾流程；`landrop.exe` 原有 Ctrl+C / 关闭控制台窗口退出方式保留 |
+| 前端入口 | 会话栏头部新增电源图标按钮（仅 `127.0.0.1` / `localhost` 页面显示，远程设备页面隐藏），点击二次确认后调用退出接口；退出后显示「LanDrop 已退出」提示层并停止 SSE 重连 |
+| 模块 | 新增 `src/runtime.rs`（退出标志 + 测试用复位）；`lib.rs` 导出 `app` / `runtime`；`Cargo.toml` 增加 `[[bin]] landropw` |
+
+### 10.3 验证结果
+
+| 验证项 | 结果 |
+| :--- | :--- |
+| `cargo check --all-targets` | 零警告 |
+| `cargo test` | 29 单元 + 15 集成全部通过（新增：私聊/群聊文件 `to_id` 端到端断言、`to_id` JSON 字段断言、`/api/shutdown` 置位与幂等、前端退出接口与 DOM id 契约） |
+| `cargo build --release` | `landrop.exe` 686,080 字节（子系统 3）、`landropw.exe` 687,104 字节（子系统 2） |
+| 双节点实机 + 无头 Edge 自动化 | A/B 互发群文件与双向私聊文件：**两端群聊视图只显示群文件，私聊视图只显示私聊消息与私聊文件**；侧栏预览不串会话；运行时异常 0 |
+| 退出按钮 | 点击后出现「LanDrop 已退出」遮罩，节点 A 优雅退出（健康检查由 200 变连接失败），同机节点 B 不受影响；`landropw.exe` 通过同一接口退出，退出码 0 |
+| 非回环拒绝 | 从局域网地址 `http://192.168.1.20:18092/api/shutdown` 调用返回 `403 shutdown is only allowed from localhost`，服务继续正常响应 |
+| 无黑窗启动 | `landropw.exe --window` 实测拉起 `msedge --app=http://127.0.0.1:18096/ --user-data-dir=<data>/ui-profile`，进程 `MainWindowTitle` 为空、无控制台 |
+
+### 10.4 本次未纳入
+
+- 剪贴板图片 / 富文本同步、文件夹打包、断点续传、限速；
+- 消息与文件索引持久化（仍为内存态，重启清空）；
+- 系统托盘、开机自启（单实例复用已在 10.5 中实现）；
+- 剪贴板图片 / 富文本同步（当前仅同步纯文本）。
+
+### 10.5 v0.1.1 稳定性修复（防卡顿 / 防死机 / 启动体验）
+
+| 问题 | 根因 | 修复 |
+| :--- | :--- | :--- |
+| 重复双击 `landropw.exe` 弹「LanDrop 启动失败 / os error 10048 / 端口被占用」 | 端口已被先前启动的实例占用，新进程直接报错退出，用户找不到已最小化/关闭的窗口 | `app::run` 在 `TcpListener::bind` 返回 `AddrInUse` 时先探测 `GET /api/health`，响应符合 `"ok":true` + `"proto":"landrop/` 即复用已有实例：输出提示并按配置重新拉起桌面窗口，自身以退出码 0 结束；只有端口被其它程序占用才报错（`existing_landrop_instance` / `is_landrop_health_body`） |
+| 错误弹窗按钮为「确定 / 取消」不符合错误提示习惯 | `MessageBoxW` 标志误用 `MB_OKCANCEL`（0x1） | 改为 `MB_OK`（0x0）+ `MB_ICONERROR`（0x10）+ `MB_SETFOREGROUND`（0x10000） |
+| 连续复制剪贴板或批量来消息时，界面漏消息 / 漏文件 | SSE 通道容量 64，写满后 `try_send` 静默丢弃事件 | `EventHub` 改用无界 `mpsc::channel`，`publish` 只在订阅者断开时清理，不再丢事件（压测：45 条事件全部送达） |
+| 长时间使用后界面越来越卡甚至卡死 | 剪贴板消息每条最大 1MB，200 条全量存内存并由前端整页重绘成 DOM | 服务端 `Storage::add_message` 只保留最近 **30 条**剪贴板记录（文本消息不受影响）；前端对超过 **900 字符**的消息只显示前 900 字并标注总长度，点击气泡仍复制完整内容；`renderFeed` 加 `max-height: 260px` 滚动 |
+| 短时间连续事件反复整页重建 DOM | 每个 SSE 事件同步调用 `renderFeed + renderConvList` | 前端 `scheduleLiveRender()` 用 `requestAnimationFrame` 合并同一帧内的多次重绘 |
+| 大段文本在输入框输入时卡顿 | `updateComposerState` 每次输入用 `Array.from(text).length` 生成数组 | 改用 `text.length` 计数，去掉每次输入的 O(n) 数组分配 |
+| 请求异常时按钮一直转圈 | `fetch` 无超时 | `api()` 使用 `AbortController` 增加 20 秒超时并提示「请求超时，请稍后重试」 |
+
+**版本与验证（v0.1.1）**
+- `cargo build --release --offline`：`landrop.exe` 700,416 字节（子系统 3）、`landropw.exe` 701,440 字节（子系统 2），`/api/health` 返回 `version: 0.1.1`；
+- `cargo test --offline`：32 单元 + 15 集成全部通过（新增：健康探测识别 LanDrop / 拒绝其它服务、剪贴板历史上限独立于文本上限）；
+- 压测（45 × 300KB 剪贴板消息连续 POST）：平均 44ms、最大 71ms，期间 `/api/health` 45ms 响应；存储仅保留 30 条剪贴板消息，SSE 收到 45/45 条事件；
+- 重复实例实机验证：同端口启动第二个进程输出「检测到本机已有 LanDrop 实例在运行…已复用该实例」并以退出码 0 结束；被 Python 监听的非 LanDrop 端口占用的进程仍以退出码 1 给出明确错误；
+- 隐私脱敏：文档与截图中移除内网 IP 与本机用户目录，替换为 `192.168.1.20` / 相对路径示例；`dist/*.exe` 中无本机路径、用户名或内网地址字符串。

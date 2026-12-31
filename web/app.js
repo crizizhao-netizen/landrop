@@ -1,0 +1,1409 @@
+/* ==========================================================================
+   LanDrop 桌面工作台前端逻辑（零依赖原生 JS）
+   - 会话模型：'all' = 局域网群聊（广播 + 全部文件）；peerId = 与某台设备的私聊
+   - 数据来源：REST 拉取初始快照 + SSE 实时增量；断线自动重连并全量刷新
+   - 安全：paired 模式下 PIN 保存在 localStorage，所有请求带 X-Landrop-Token
+   ========================================================================== */
+(function () {
+  'use strict';
+
+  var LS_TOKEN = 'landrop_token_v1';
+  var LS_TARGETS = 'landrop_file_targets_v1';
+  var MSG_GROUP = 'all';
+  var MAX_MESSAGE_WARN = 5000;
+  var MSG_PREVIEW_CHARS = 900; // 超长消息（如大段剪贴板文本）在气泡中只预览前 N 个字符，避免整页重绘卡死
+  var TIME_SEP_GAP = 300; // 秒：相邻消息间隔超过 5 分钟插入时间分隔条
+
+  var state = {
+    health: null,
+    token: '',
+    peers: new Map(),
+    messages: new Map(),
+    files: new Map(),
+    fileTargets: {}, // fileId -> peerId（本机定向发送记录，页面刷新后仍能归入对应会话）
+    active: MSG_GROUP,
+    unread: Object.create(null),
+    uploads: new Map(),
+    sending: false,
+    started: false,
+    sseState: 'connecting',
+    exited: false
+  };
+
+  var dom = {};
+  var es = null;
+  var reconnectTimer = null;
+  var sseOpenedOnce = false;
+  var uploadSeq = 0;
+  var dragDepth = 0;
+  var uploadZone = null;
+  var liveRenderQueued = false;
+
+  var AVATAR_GRADIENTS = [
+    ['#6b8cff', '#3d6bf5'],
+    ['#5ec6a8', '#1e9e7a'],
+    ['#f6a35c', '#e2792b'],
+    ['#b18cff', '#7c55f0'],
+    ['#f57ea8', '#d94c86'],
+    ['#4fc3e8', '#1f93c9'],
+    ['#f2b84b', '#d9921a'],
+    ['#7f93ad', '#5a6d88']
+  ];
+  var GROUP_GRADIENT = 'linear-gradient(135deg, #4f8dff, #2f6bff)';
+
+  /* ============================== 基础工具 ============================== */
+
+  function $(id) { return document.getElementById(id); }
+
+  function esc(value) {
+    return String(value === null || value === undefined ? '' : value).replace(/[&<>"']/g, function (c) {
+      return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c];
+    });
+  }
+
+  function pad2(n) { return n < 10 ? '0' + n : '' + n; }
+
+  function hashStr(s) {
+    var h = 2166136261 >>> 0;
+    s = String(s || '');
+    for (var i = 0; i < s.length; i++) {
+      h ^= s.charCodeAt(i);
+      h = Math.imul(h, 16777619) >>> 0;
+    }
+    return h >>> 0;
+  }
+
+  function avatarBg(id) {
+    var g = AVATAR_GRADIENTS[hashStr(id) % AVATAR_GRADIENTS.length];
+    return 'linear-gradient(135deg, ' + g[0] + ', ' + g[1] + ')';
+  }
+
+  function initialOf(name) {
+    var s = String(name || '').trim();
+    if (!s) return '?';
+    var first = Array.from(s)[0];
+    return first.toUpperCase();
+  }
+
+  function toMs(ts) {
+    var n = Number(ts) || 0;
+    return n > 1e12 ? n : n * 1000;
+  }
+
+  function fmtClock(ts) {
+    var d = new Date(toMs(ts));
+    return pad2(d.getHours()) + ':' + pad2(d.getMinutes());
+  }
+
+  function dayStart(d) {
+    return new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
+  }
+
+  function fmtSeparator(ts) {
+    var d = new Date(toMs(ts));
+    var now = new Date();
+    var diffDays = Math.round((dayStart(now) - dayStart(d)) / 86400000);
+    var hm = fmtClock(ts);
+    if (diffDays === 0) return '今天 ' + hm;
+    if (diffDays === 1) return '昨天 ' + hm;
+    if (d.getFullYear() === now.getFullYear()) return (d.getMonth() + 1) + '月' + d.getDate() + '日 ' + hm;
+    return d.getFullYear() + '年' + (d.getMonth() + 1) + '月' + d.getDate() + '日 ' + hm;
+  }
+
+  function fmtListTime(ts) {
+    var d = new Date(toMs(ts));
+    var now = new Date();
+    var diffDays = Math.round((dayStart(now) - dayStart(d)) / 86400000);
+    if (diffDays === 0) return fmtClock(ts);
+    if (diffDays === 1) return '昨天';
+    if (d.getFullYear() === now.getFullYear()) return (d.getMonth() + 1) + '/' + d.getDate();
+    return String(d.getFullYear()).slice(2) + '/' + (d.getMonth() + 1) + '/' + d.getDate();
+  }
+
+  function fmtSize(bytes) {
+    var n = Number(bytes) || 0;
+    if (n < 1024) return n + ' B';
+    var units = ['KB', 'MB', 'GB', 'TB'];
+    var v = n / 1024;
+    var i = 0;
+    while (v >= 1024 && i < units.length - 1) { v /= 1024; i++; }
+    var text = v >= 100 ? v.toFixed(0) : v >= 10 ? v.toFixed(1) : v.toFixed(2);
+    return text + ' ' + units[i];
+  }
+
+  function oneLine(text, max) {
+    var s = String(text || '').replace(/\s+/g, ' ').trim();
+    var limit = max || 42;
+    var chars = Array.from(s);
+    if (chars.length > limit) return chars.slice(0, limit).join('') + '…';
+    return s;
+  }
+
+  function fileCategory(name) {
+    var parts = String(name || '').split('.');
+    var ext = parts.length > 1 ? parts.pop().toLowerCase() : '';
+    var groups = {
+      pdf: ['pdf'],
+      img: ['png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp', 'svg', 'ico', 'heic', 'tif', 'tiff', 'psd'],
+      zip: ['zip', 'rar', '7z', 'tar', 'gz', 'bz2', 'xz', 'iso'],
+      sheet: ['xls', 'xlsx', 'csv', 'et', 'ods'],
+      doc: ['doc', 'docx', 'rtf', 'odt', 'wps', 'txt', 'md', 'ppt', 'pptx', 'key', 'dps', 'odp'],
+      vid: ['mp4', 'mkv', 'avi', 'mov', 'wmv', 'flv', 'webm', 'm4v', 'ts'],
+      audio: ['mp3', 'wav', 'flac', 'aac', 'ogg', 'm4a', 'wma'],
+      exe: ['exe', 'msi', 'bat', 'cmd', 'apk', 'dmg', 'sh', 'ps1', 'jar']
+    };
+    var found = '';
+    Object.keys(groups).forEach(function (key) {
+      if (!found && groups[key].indexOf(ext) >= 0) found = key;
+    });
+    var label = ext ? ext.toUpperCase().slice(0, 4) : 'FILE';
+    return { cls: found || 'gen', label: label };
+  }
+
+  /* ============================== 轻提示 / 复制 ============================== */
+
+  function showToast(text, type, duration) {
+    if (!dom.toastContainer) return;
+    var el = document.createElement('div');
+    el.className = 'toast' + (type ? ' ' + type : '');
+    el.textContent = text;
+    dom.toastContainer.appendChild(el);
+    while (dom.toastContainer.children.length > 4) {
+      dom.toastContainer.removeChild(dom.toastContainer.firstChild);
+    }
+    window.setTimeout(function () {
+      el.classList.add('out');
+      window.setTimeout(function () { if (el.parentNode) el.parentNode.removeChild(el); }, 260);
+    }, duration || 2600);
+  }
+
+  function copyText(text) {
+    return new Promise(function (resolve) {
+      if (navigator.clipboard && window.isSecureContext) {
+        navigator.clipboard.writeText(text).then(function () { resolve(true); }, function () {
+          resolve(legacyCopy(text));
+        });
+        return;
+      }
+      resolve(legacyCopy(text));
+    });
+  }
+
+  function legacyCopy(text) {
+    try {
+      var ta = document.createElement('textarea');
+      ta.value = text;
+      ta.setAttribute('readonly', 'readonly');
+      ta.style.position = 'fixed';
+      ta.style.top = '-1000px';
+      ta.style.opacity = '0';
+      document.body.appendChild(ta);
+      ta.focus();
+      ta.select();
+      var ok = document.execCommand('copy');
+      document.body.removeChild(ta);
+      return !!ok;
+    } catch (e) {
+      return false;
+    }
+  }
+
+  /* ============================== 存储（token / 发送记录） ============================== */
+
+  function loadLocalState() {
+    try { state.token = localStorage.getItem(LS_TOKEN) || ''; } catch (e) { state.token = ''; }
+    try {
+      var raw = localStorage.getItem(LS_TARGETS);
+      if (raw) {
+        var obj = JSON.parse(raw);
+        if (obj && typeof obj === 'object') state.fileTargets = obj;
+      }
+    } catch (e) { state.fileTargets = {}; }
+  }
+
+  function saveToken(token) {
+    state.token = token || '';
+    try {
+      if (state.token) localStorage.setItem(LS_TOKEN, state.token);
+      else localStorage.removeItem(LS_TOKEN);
+    } catch (e) { /* 隐私模式下忽略 */ }
+  }
+
+  function saveTargets() {
+    try {
+      var keys = Object.keys(state.fileTargets);
+      if (keys.length > 400) {
+        keys.slice(0, keys.length - 400).forEach(function (k) { delete state.fileTargets[k]; });
+      }
+      localStorage.setItem(LS_TARGETS, JSON.stringify(state.fileTargets));
+    } catch (e) { /* 忽略 */ }
+  }
+
+  /* ============================== API 封装 ============================== */
+
+  function api(path, options) {
+    options = options || {};
+    var headers = {};
+    var key;
+    if (options.headers) {
+      for (key in options.headers) {
+        if (Object.prototype.hasOwnProperty.call(options.headers, key)) headers[key] = options.headers[key];
+      }
+    }
+    if (state.token) headers['X-Landrop-Token'] = state.token;
+    var init = { method: options.method || 'GET', headers: headers };
+    if (options.body !== undefined) init.body = options.body;
+    // 给普通接口加 20 秒超时，避免服务异常时按钮/加载状态永远卡住
+    var controller = window.AbortController ? new AbortController() : null;
+    var timer = null;
+    if (controller) {
+      init.signal = controller.signal;
+      timer = window.setTimeout(function () { try { controller.abort(); } catch (e) { /* 忽略 */ } }, 20000);
+    }
+    function clearTimer() { if (timer) { window.clearTimeout(timer); timer = null; } }
+    return fetch(path, init).then(function (res) {
+      clearTimer();
+      if (res.status === 401) {
+        showAuthModal();
+        var err = new Error('需要配对 PIN');
+        err.unauthorized = true;
+        throw err;
+      }
+      return res.text().then(function (text) {
+        var data = null;
+        try { data = text ? JSON.parse(text) : null; } catch (e) { data = null; }
+        if (!res.ok) {
+          var msg = (data && data.error) ? data.error : ('请求失败（HTTP ' + res.status + '）');
+          throw new Error(msg);
+        }
+        return data;
+      });
+    }, function () {
+      clearTimer();
+      var err = new Error(controller && controller.signal.aborted
+        ? '请求超时，请稍后重试'
+        : '无法连接本机 LanDrop 服务，请确认程序仍在运行');
+      err.network = true;
+      throw err;
+    });
+  }
+
+  function handleErr(err) {
+    if (!err || err.unauthorized) return;
+    showToast(err.message || '操作失败', 'error');
+  }
+
+  /* ============================== 数据加载 ============================== */
+
+  function loadPeers() {
+    return api('/api/peers').then(function (list) {
+      var next = new Map();
+      (Array.isArray(list) ? list : []).forEach(function (p) {
+        if (p && p.device_id) next.set(p.device_id, p);
+      });
+      state.peers = next;
+      if (state.active !== MSG_GROUP && !state.peers.has(state.active)) state.active = MSG_GROUP;
+      updateHeader();
+      renderConvList();
+    });
+  }
+
+  function loadMessages() {
+    return api('/api/messages').then(function (list) {
+      (Array.isArray(list) ? list : []).forEach(function (m) {
+        if (m && m.id) state.messages.set(m.id, m);
+      });
+    });
+  }
+
+  function loadFiles() {
+    return api('/api/files').then(function (list) {
+      (Array.isArray(list) ? list : []).forEach(function (f) {
+        if (f && f.id) state.files.set(f.id, f);
+      });
+    });
+  }
+
+  function refreshAll() {
+    return Promise.all([loadPeers(), loadMessages(), loadFiles()]).then(function () {
+      renderAll(true);
+    });
+  }
+
+  function renderAll(forceBottom) {
+    updateHeader();
+    renderConvList();
+    renderFeed(!!forceBottom);
+    renderUploads();
+  }
+
+  /* ============================== 会话与消息归属 ============================== */
+
+  function myId() { return (state.health && state.health.device_id) || ''; }
+
+  function msgInConv(convId, m) {
+    // 群聊：to_id 为空或 all；私聊：严格按 to_id 判定，群消息不再混入私聊记录
+    if (convId === MSG_GROUP) return !m.to_id || m.to_id === MSG_GROUP;
+    if (m.from_id === myId()) return m.to_id === convId;
+    return m.from_id === convId && m.to_id === myId();
+  }
+
+  function fileInConv(convId, f) {
+    // 归属依据：服务端 FileMeta.to_id（空 = 群聊广播；非空 = 定向私聊接收方 device_id）
+    // 兼容兜底：旧记录 / 旧服务端没有 to_id 时，退回 localStorage 中的 fileTargets 映射
+    var me = myId();
+    var to = (f.to_id && f.to_id !== MSG_GROUP) ? f.to_id : '';
+    var legacy = state.fileTargets[f.id];
+    var privateTo = to || ((legacy && legacy !== MSG_GROUP) ? legacy : '');
+    if (convId === MSG_GROUP) return !privateTo; // 私聊文件不进入群聊记录
+    if (f.from_id === me) return privateTo === convId; // 我发出的定向文件
+    // 对方发来的文件：私聊文件只归属于 from_id 对应的私聊会话
+    return f.from_id === convId && !!privateTo;
+  }
+
+  function isGroupConv(id) { return id === MSG_GROUP; }
+
+  function onlinePeers() {
+    var out = [];
+    state.peers.forEach(function (p) { if (p.online) out.push(p); });
+    return out;
+  }
+
+  function sortedPeers() {
+    var list = Array.from(state.peers.values());
+    list.sort(function (a, b) {
+      if (!!a.online !== !!b.online) return a.online ? -1 : 1;
+      try {
+        return String(a.name || '').localeCompare(String(b.name || ''), 'zh-Hans-CN');
+      } catch (e) {
+        return String(a.name || '') < String(b.name || '') ? -1 : 1;
+      }
+    });
+    return list;
+  }
+
+  function selectConv(id) {
+    if (id !== MSG_GROUP && !state.peers.has(id)) id = MSG_GROUP;
+    state.active = id;
+    state.unread[id] = 0;
+    updateHeader();
+    renderConvList();
+    renderFeed(true);
+    renderUploads();
+    if (dom.messageInput) dom.messageInput.focus();
+  }
+
+  function convTitle(id) {
+    if (isGroupConv(id)) return '局域网群聊';
+    var p = state.peers.get(id);
+    return p ? (p.name || '未命名设备') : '未知设备';
+  }
+
+  /* ============================== 渲染：顶部 / 侧栏 ============================== */
+
+  function updateHeader() {
+    if (!state.health) return;
+    var active = state.active;
+    if (isGroupConv(active)) {
+      var peers = Array.from(state.peers.values());
+      var online = peers.filter(function (p) { return p.online; }).length;
+      dom.chatTitle.textContent = '局域网群聊';
+      dom.chatSubtitle.textContent = peers.length
+        ? (online + ' 台设备在线 · 共 ' + peers.length + ' 台已发现 · 广播给所有在线设备')
+        : '等待发现局域网设备…（广播被拦截时可点右上角手动添加）';
+      dom.chatAvatar.textContent = '群';
+      dom.chatAvatar.style.background = GROUP_GRADIENT;
+      dom.messageInput.placeholder = '发消息到 局域网群聊…';
+      dom.dropHint.textContent = '将发送到：局域网群聊';
+    } else {
+      var p = state.peers.get(active);
+      if (!p) { state.active = MSG_GROUP; updateHeader(); return; }
+      dom.chatTitle.textContent = p.name || '未命名设备';
+      dom.chatSubtitle.textContent = (p.online ? '在线' : '离线') + ' · ' + p.ip + ':' + p.http_port + (p.manual ? ' · 手动添加' : '');
+      dom.chatAvatar.textContent = initialOf(p.name);
+      dom.chatAvatar.style.background = avatarBg(p.device_id);
+      dom.messageInput.placeholder = '发消息给 ' + (p.name || '对方') + '…';
+      dom.dropHint.textContent = '将发送到：' + (p.name || '对方');
+    }
+  }
+
+  function lastItemOfConv(convId) {
+    var best = null;
+    var me = myId();
+    state.messages.forEach(function (m) {
+      if (!msgInConv(convId, m)) return;
+      if (!best || toMs(m.ts) >= best.ts) {
+        var text = (m.kind === 'clipboard' ? '[剪贴板] ' : '');
+        var body = oneLine(m.content);
+        if (isGroupConv(convId) && m.from_id !== me) {
+          text += (m.from_name || '对方') + ': ' + body;
+        } else if (m.from_id === me) {
+          text += '我: ' + body;
+        } else {
+          text += body;
+        }
+        best = { ts: toMs(m.ts), text: text, rawTs: m.ts };
+      }
+    });
+    state.files.forEach(function (f) {
+      if (!fileInConv(convId, f)) return;
+      if (!best || toMs(f.ts) >= best.ts) {
+        var text = '[文件] ' + f.name;
+        if (f.from_id === me) text = '我: ' + text;
+        else if (f.from_name) text = f.from_name + ': ' + text;
+        best = { ts: toMs(f.ts), text: text, rawTs: f.ts };
+      }
+    });
+    return best;
+  }
+
+  function renderConvList() {
+    if (!state.health || !dom.convList) return;
+    var peers = sortedPeers();
+    var online = peers.filter(function (p) { return p.online; }).length;
+    dom.peerCountBadge.textContent = online + '/' + peers.length;
+
+    var html = '';
+    // 群聊
+    var groupLast = lastItemOfConv(MSG_GROUP);
+    var groupUnread = state.unread[MSG_GROUP] || 0;
+    html += '<button type="button" class="conv-item' + (state.active === MSG_GROUP ? ' active' : '') + '" role="option" aria-selected="' + (state.active === MSG_GROUP) + '" data-conv="' + MSG_GROUP + '">'
+      + '<span class="avatar" style="background:' + GROUP_GRADIENT + '"><span>群</span></span>'
+      + '<span class="conv-meta">'
+      + '<span class="conv-top"><span class="conv-name">局域网群聊</span>'
+      + (groupUnread ? '<span class="unread">' + (groupUnread > 99 ? '99+' : groupUnread) + '</span>' : '')
+      + '<span class="conv-time">' + (groupLast ? esc(fmtListTime(groupLast.rawTs)) : '') + '</span></span>'
+      + '<span class="conv-sub">' + (groupLast ? esc(groupLast.text) : (online > 0 ? online + ' 台设备在线' : '发送消息或拖入文件，广播给所有在线设备')) + '</span>'
+      + '</span></button>';
+
+    // 私聊
+    peers.forEach(function (p) {
+      var id = p.device_id;
+      var last = lastItemOfConv(id);
+      var unread = state.unread[id] || 0;
+      var sub = last ? last.text : (p.online ? '在线 · 点击开始私聊' : '离线 · 上次可见 ' + fmtListTime(p.last_seen));
+      html += '<button type="button" class="conv-item' + (state.active === id ? ' active' : '') + '" role="option" aria-selected="' + (state.active === id) + '" data-conv="' + esc(id) + '">'
+        + '<span class="avatar" style="background:' + avatarBg(id) + '"><span>' + esc(initialOf(p.name)) + '</span>'
+        + '<i class="presence' + (p.online ? ' online' : '') + '"></i></span>'
+        + '<span class="conv-meta">'
+        + '<span class="conv-top"><span class="conv-name">' + esc(p.name || '未命名设备') + '</span>'
+        + (unread ? '<span class="unread">' + (unread > 99 ? '99+' : unread) + '</span>' : '')
+        + '<span class="conv-time">' + (last ? esc(fmtListTime(last.rawTs)) : '') + '</span></span>'
+        + '<span class="conv-sub' + (p.online ? '' : ' offline') + '">' + esc(sub) + '</span>'
+        + '</span></button>';
+    });
+
+    if (!peers.length) {
+      html += '<div class="conv-empty">还没有发现其它设备。<br>请确认对方已启动 LanDrop 且在同一局域网；<br>若广播被防火墙拦截，点右上角 <b>+</b> 手动添加 IP。</div>';
+    }
+    dom.convList.innerHTML = html;
+  }
+
+  /* ============================== 渲染：消息流 ============================== */
+
+  function nearBottom() {
+    if (!dom.feed) return true;
+    return dom.feed.scrollHeight - dom.feed.scrollTop - dom.feed.clientHeight < 120;
+  }
+
+  function emptyFeedHtml() {
+    var group = isGroupConv(state.active);
+    return '<div class="feed-empty">'
+      + '<div class="empty-ico"><svg viewBox="0 0 24 24" width="30" height="30" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'
+      + '<path d="M21 11.5a8.4 8.4 0 0 1-8.5 8.3 8.8 8.8 0 0 1-3.9-.9L3.5 20.5l1.6-4.8A8 8 0 0 1 4 11.5 8.4 8.4 0 0 1 12.5 3.2 8.4 8.4 0 0 1 21 11.5Z"></path>'
+      + '</svg></div>'
+      + '<strong>' + (group ? '还没有人发言' : '还没有私聊记录') + '</strong>'
+      + '<span>' + (group ? '发一句文字打个招呼，或把文件直接拖进窗口' : '在下方输入消息，或拖入文件发给对方') + '</span>'
+      + '</div>';
+  }
+
+  function avatarHtml(id, name) {
+    return '<span class="avatar" style="background:' + avatarBg(id) + '">' + esc(initialOf(name)) + '</span>';
+  }
+
+  function collectFeedItems() {
+    var active = state.active;
+    var items = [];
+    state.messages.forEach(function (m) {
+      if (msgInConv(active, m)) items.push({ type: 'msg', ts: toMs(m.ts), id: m.id, data: m });
+    });
+    state.files.forEach(function (f) {
+      if (fileInConv(active, f)) items.push({ type: 'file', ts: toMs(f.ts), id: f.id, data: f });
+    });
+    items.sort(function (a, b) {
+      if (a.ts !== b.ts) return a.ts - b.ts;
+      if (a.type !== b.type) return a.type === 'file' ? -1 : 1;
+      return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
+    });
+    return items;
+  }
+
+  function renderFeed(forceBottom) {
+    if (!state.health || !dom.feed) return;
+    var stick = forceBottom || nearBottom();
+    var items = collectFeedItems();
+    var html = '';
+    var lastTs = 0;
+    var me = myId();
+    var active = state.active;
+
+    if (!items.length) {
+      html = emptyFeedHtml();
+    }
+
+    items.forEach(function (item) {
+      if (lastTs === 0 || item.ts - lastTs > TIME_SEP_GAP * 1000) {
+        html += '<div class="time-sep">' + esc(fmtSeparator(item.ts / 1000)) + '</div>';
+        lastTs = item.ts;
+      }
+      if (item.type === 'msg') {
+        html += renderMessageRow(item.data, me, active);
+      } else {
+        html += renderFileRow(item.data, me);
+      }
+    });
+
+    dom.feed.innerHTML = html;
+    if (uploadZone) dom.feed.appendChild(uploadZone);
+    renderUploadItems();
+    if (stick) dom.feed.scrollTop = dom.feed.scrollHeight;
+  }
+
+  function renderMessageRow(m, me, active) {
+    var mine = m.from_id === me;
+    var showName = !mine && isGroupConv(active);
+    var clip = m.kind === 'clipboard';
+    var content = m.content || '';
+    var isLong = content.length > MSG_PREVIEW_CHARS;
+    var shown = isLong ? content.slice(0, MSG_PREVIEW_CHARS) + '…' : content;
+    var more = isLong
+      ? '<span class="msg-more">已折叠显示前 ' + MSG_PREVIEW_CHARS + ' 个字符（共 ' + content.length + ' 字符）· 点击气泡复制完整内容</span>'
+      : '';
+    return '<div class="msg-row ' + (mine ? 'me' : 'other') + '" data-msg-id="' + esc(m.id) + '">'
+      + (mine ? '' : avatarHtml(m.from_id, m.from_name || '对方'))
+      + '<div class="msg-body">'
+      + (showName ? '<div class="msg-name">' + esc(m.from_name || '对方') + '</div>' : '')
+      + '<div class="msg-bubble copyable' + (isLong ? ' is-long' : '') + '" data-copy-msg="' + esc(m.id) + '" title="' + (isLong ? '点击复制完整内容' : '点击复制文字') + '">' + esc(shown) + more + '</div>'
+      + '<div class="msg-sub">' + (clip ? '<span class="msg-tag">剪贴板</span>' : '') + '<span>' + esc(fmtClock(m.ts)) + '</span></div>'
+      + '</div></div>';
+  }
+
+  /// 把短时间内的多条实时事件合并到下一帧统一重绘，避免连续事件（如剪贴板同步、
+  /// 批量到文件）触发整页 DOM 反复重建造成卡顿。
+  function scheduleLiveRender() {
+    if (liveRenderQueued) return;
+    liveRenderQueued = true;
+    var run = function () {
+      liveRenderQueued = false;
+      renderFeed(false);
+      renderConvList();
+    };
+    if (window.requestAnimationFrame) window.requestAnimationFrame(run);
+    else window.setTimeout(run, 16);
+  }
+
+  function renderFileRow(f, me) {
+    var mine = f.from_id === me;
+    var cat = fileCategory(f.name);
+    var meta = (mine ? '我' : (f.from_name || '对方')) + ' · ' + fmtSize(f.size);
+    return '<div class="msg-row ' + (mine ? 'me' : 'other') + '" data-file-id="' + esc(f.id) + '">'
+      + (mine ? '' : avatarHtml(f.from_id, f.from_name || '对方'))
+      + '<div class="msg-body">'
+      + '<div class="file-card">'
+      + '<span class="file-ico ' + cat.cls + '">' + esc(cat.label) + '</span>'
+      + '<span class="file-info">'
+      + '<span class="file-name" title="' + esc(f.name) + '">' + esc(f.name) + '</span>'
+      + '<span class="file-meta">' + esc(meta) + ' · ' + esc(fmtClock(f.ts)) + '</span>'
+      + '</span>'
+      + '<span class="file-actions">'
+      + '<a class="file-btn" href="' + esc(fileDownloadUrl(f.id)) + '" download="' + esc(f.name) + '">下载</a>'
+      + '<button type="button" class="file-btn danger" data-del-file="' + esc(f.id) + '">删除</button>'
+      + '</span>'
+      + '</div></div></div>';
+  }
+
+  function fileDownloadUrl(id) {
+    var url = '/api/files/' + encodeURIComponent(id) + '/download';
+    if (state.token) url += '?token=' + encodeURIComponent(state.token);
+    return url;
+  }
+
+  /* ============================== 渲染：上传进度 ============================== */
+
+  function ensureUploadZone() {
+    if (!uploadZone) {
+      uploadZone = document.createElement('div');
+      uploadZone.className = 'upload-zone';
+    }
+  }
+
+  function renderUploads() {
+    renderUploadItems();
+  }
+
+  function renderUploadItems() {
+    if (!uploadZone) return;
+    // 新增或刷新上传进度时，若用户原本就在底部，则跟随滚动，保证进度卡片可见
+    var stick = nearBottom();
+    var active = state.active;
+    var html = '';
+    state.uploads.forEach(function (u) {
+      if (u.target !== active) return;
+      var failed = u.status === 'error';
+      var done = u.status === 'done';
+      var pct = failed ? 100 : Math.max(0, Math.min(100, u.pct || 0));
+      var note = failed ? (u.note || '上传失败') : done ? '已发送' : ('正在发送 · ' + fmtSize(u.size));
+      var badge = fileCategory(u.name);
+      html += '<div class="msg-row me upload-row"><div class="upload-item' + (failed ? ' error' : '') + '">'
+        + '<div class="upload-top">'
+        + '<span class="file-ico ' + badge.cls + '" style="width:28px;height:28px;border-radius:8px;font-size:9px">' + esc(badge.label) + '</span>'
+        + '<span class="name" title="' + esc(u.name) + '">' + esc(u.name) + '</span>'
+        + '<span class="pct">' + (failed ? '失败' : done ? '完成' : pct + '%') + '</span>'
+        + '</div>'
+        + '<div class="upload-bar"><i style="width:' + pct + '%"></i></div>'
+        + '<div class="upload-note">' + esc(note) + '</div>'
+        + '</div></div>';
+    });
+    uploadZone.innerHTML = html;
+    if (uploadZone.parentNode !== dom.feed) dom.feed.appendChild(uploadZone);
+    if (stick) dom.feed.scrollTop = dom.feed.scrollHeight;
+  }
+
+  /* ============================== 发送文字 ============================== */
+
+  function updateComposerState() {
+    if (!dom.messageInput) return;
+    var text = dom.messageInput.value;
+    var trimmed = text.trim();
+    dom.sendBtn.disabled = state.sending || !trimmed;
+    // 直接使用 length 计数，避免对超长文本每次输入都 Array.from 分配数组导致输入卡顿
+    dom.charCount.textContent = String(text.length);
+    dom.charCount.classList.toggle('over', text.length > MAX_MESSAGE_WARN);
+  }
+
+  function autoResize() {
+    var ta = dom.messageInput;
+    ta.style.height = 'auto';
+    var max = 132;
+    var h = Math.min(ta.scrollHeight, max);
+    ta.style.height = h + 'px';
+    ta.style.overflowY = ta.scrollHeight > max ? 'auto' : 'hidden';
+  }
+
+  function sendMessage() {
+    if (state.sending) return;
+    var content = dom.messageInput.value;
+    if (!content.trim()) return;
+    var toId = state.active;
+    state.sending = true;
+    updateComposerState();
+    api('/api/messages', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ content: content, to_id: toId, kind: 'text' })
+    }).then(function (data) {
+      if (data && data.message && data.message.id) {
+        state.messages.set(data.message.id, data.message);
+      }
+      dom.messageInput.value = '';
+      autoResize();
+      updateComposerState();
+      renderFeed(true);
+      renderConvList();
+      var n = (data && Number(data.queued_peers)) || 0;
+      if (isGroupConv(toId)) {
+        showToast(n > 0 ? ('已发送，正在推送到 ' + n + ' 台在线设备') : '已记入群聊（当前没有其它在线设备）', 'success', 2000);
+      } else {
+        var p = state.peers.get(toId);
+        if (n > 0) showToast('已发送给 ' + convTitle(toId), 'success', 1800);
+        else showToast('已记录（' + convTitle(toId) + ' 当前离线，对方上线前无法送达）', 'info', 2600);
+        void p;
+      }
+    }).catch(function (err) {
+      handleErr(err);
+    }).then(function () {
+      state.sending = false;
+      updateComposerState();
+      dom.messageInput.focus();
+    });
+  }
+
+  /* ============================== 文件上传 ============================== */
+
+  function uploadFiles(fileList) {
+    var files = Array.prototype.slice.call(fileList || []);
+    if (!files.length) return;
+    files.forEach(function (f) { uploadOne(f); });
+  }
+
+  function uploadOne(file) {
+    if (!state.health) { showToast('尚未连接到 LanDrop 服务', 'error'); return; }
+    var id = 'up_' + (++uploadSeq) + '_' + Date.now().toString(36);
+    var target = state.active;
+    var item = { id: id, name: file.name || 'unnamed', size: file.size || 0, target: target, pct: 0, status: 'uploading', note: '', xhr: null };
+    state.uploads.set(id, item);
+    renderUploadItems();
+
+    var xhr = new XMLHttpRequest();
+    item.xhr = xhr;
+    xhr.open('POST', '/api/files/upload', true);
+    xhr.setRequestHeader('Content-Type', 'application/octet-stream');
+    xhr.setRequestHeader('X-Filename', encodeURIComponent(item.name));
+    xhr.setRequestHeader('X-From-Id', state.health.device_id);
+    xhr.setRequestHeader('X-From-Name', encodeURIComponent(state.health.device_name || ''));
+    if (state.token) xhr.setRequestHeader('X-Landrop-Token', state.token);
+    // 群聊传 "all"（服务端解析为全部在线设备）；私聊传对端 device_id
+    xhr.setRequestHeader('X-Target-Peer', target);
+
+    xhr.upload.onprogress = function (ev) {
+      if (ev.lengthComputable && ev.total > 0) {
+        item.pct = Math.floor(ev.loaded / ev.total * 100);
+        renderUploadItems();
+      }
+    };
+
+    xhr.onload = function () {
+      var data = null;
+      try { data = xhr.responseText ? JSON.parse(xhr.responseText) : null; } catch (e) { data = null; }
+      if (xhr.status === 200 && data && data.id) {
+        item.status = 'done';
+        item.pct = 100;
+        renderUploadItems();
+        if (!isGroupConv(target)) {
+          state.fileTargets[data.id] = target;
+          saveTargets();
+        }
+        state.files.set(data.id, data);
+        renderFeed(state.active === target);
+        renderConvList();
+        var receivers;
+        if (isGroupConv(target)) {
+          receivers = onlinePeers().length;
+        } else {
+          var peer = state.peers.get(target);
+          receivers = peer && peer.online ? 1 : 0;
+        }
+        var tip = '已发送「' + data.name + '」' + (receivers > 0 ? '，推送至 ' + receivers + ' 台设备' : '（已保存，暂无在线接收方）');
+        showToast(tip, 'success', 2600);
+        window.setTimeout(function () {
+          state.uploads.delete(id);
+          renderUploadItems();
+        }, 900);
+      } else if (xhr.status === 401) {
+        state.uploads.delete(id);
+        renderUploadItems();
+        showAuthModal();
+      } else {
+        failUpload(item, (data && data.error) || ('上传失败（HTTP ' + xhr.status + '）'));
+      }
+    };
+
+    xhr.onerror = function () { failUpload(item, '网络错误，上传中断'); };
+    xhr.onabort = function () { failUpload(item, '上传已取消'); };
+
+    try {
+      xhr.send(file);
+    } catch (e) {
+      failUpload(item, '无法读取文件：' + (e && e.message ? e.message : '未知错误'));
+    }
+  }
+
+  function failUpload(item, message) {
+    item.status = 'error';
+    item.note = message;
+    renderUploadItems();
+    showToast('「' + item.name + '」上传失败：' + message, 'error', 3600);
+    window.setTimeout(function () {
+      state.uploads.delete(item.id);
+      renderUploadItems();
+    }, 5200);
+  }
+
+  /* ============================== 文件删除 ============================== */
+
+  function deleteFile(id) {
+    var f = state.files.get(id);
+    if (!f) return;
+    var ok = window.confirm('确定删除文件「' + f.name + '」？\n将同时删除接收目录中的文件，且无法恢复。');
+    if (!ok) return;
+    api('/api/files/' + encodeURIComponent(id), { method: 'DELETE' }).then(function () {
+      state.files.delete(id);
+      if (state.fileTargets[id]) { delete state.fileTargets[id]; saveTargets(); }
+      renderFeed(true);
+      renderConvList();
+      showToast('文件已删除', 'info', 1600);
+    }).catch(handleErr);
+  }
+
+  /* ============================== 剪贴板 ============================== */
+
+  function pushClipboard() {
+    if (dom.pushClipboardBtn.disabled) return;
+    dom.pushClipboardBtn.disabled = true;
+    var prevText = dom.pushClipboardBtn.textContent;
+    dom.pushClipboardBtn.textContent = '推送中…';
+    api('/api/clipboard/push', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ to_id: state.active })
+    }).then(function (data) {
+      if (data && data.message && data.message.id) {
+        state.messages.set(data.message.id, data.message);
+      }
+      renderFeed(true);
+      renderConvList();
+      var n = (data && Number(data.queued_peers)) || 0;
+      showToast(n > 0 ? ('剪贴板已推送到 ' + n + ' 台在线设备') : '剪贴板内容已记录（当前没有在线接收方）', 'success', 2200);
+    }).catch(handleErr).then(function () {
+      dom.pushClipboardBtn.disabled = false;
+      dom.pushClipboardBtn.textContent = prevText;
+    });
+  }
+
+  function setClipboardEnabled(enabled) {
+    if (!dom.clipboardToggle) return;
+    dom.clipboardToggle.checked = !!enabled;
+    if (state.health) state.health.auto_clipboard_sync = !!enabled;
+  }
+
+  /* ============================== 手动添加设备 ============================== */
+
+  function showManualPeerForm() {
+    dom.manualPeerForm.classList.remove('hidden');
+    dom.toggleManualPeerBtn.setAttribute('aria-expanded', 'true');
+    dom.manualPeerIp.focus();
+  }
+
+  function hideManualPeerForm() {
+    dom.manualPeerForm.classList.add('hidden');
+    dom.toggleManualPeerBtn.setAttribute('aria-expanded', 'false');
+    dom.manualPeerForm.reset();
+    dom.manualPeerPort.value = (state.health && state.health.http_port) || 18080;
+  }
+
+  function submitManualPeer(e) {
+    e.preventDefault();
+    var ip = dom.manualPeerIp.value.trim();
+    var port = Number(dom.manualPeerPort.value);
+    if (!ip) { showToast('请填写对方 IP 地址', 'error'); dom.manualPeerIp.focus(); return; }
+    if (!isFinite(port) || Math.floor(port) !== port || port < 1 || port > 65535) {
+      showToast('端口号需为 1-65535 的整数', 'error');
+      dom.manualPeerPort.focus();
+      return;
+    }
+    dom.submitManualPeerBtn.disabled = true;
+    api('/api/peers/manual', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ip: ip, http_port: port })
+    }).then(function (peer) {
+      if (peer && peer.device_id) {
+        state.peers.set(peer.device_id, peer);
+        hideManualPeerForm();
+        showToast('已连接设备「' + (peer.name || ip) + '」', 'success', 2200);
+        selectConv(peer.device_id);
+      } else {
+        showToast('设备已登记', 'success', 1800);
+      }
+    }).catch(handleErr).then(function () {
+      dom.submitManualPeerBtn.disabled = false;
+    });
+  }
+
+  /* ============================== SSE 实时通道 ============================== */
+
+  function setSSE(mode) {
+    if (state.sseState === mode && dom.sseDot) return;
+    state.sseState = mode;
+    if (!dom.sseDot) return;
+    dom.sseDot.classList.remove('connecting', 'online', 'offline');
+    dom.sseDot.classList.add(mode);
+    dom.sseStatusText.textContent = mode === 'online' ? '已连接' : mode === 'offline' ? '已断开' : '连接中';
+    dom.sseChip.title = mode === 'online' ? '实时通道已连接' : mode === 'offline' ? '实时通道断开，正在重连…' : '正在连接实时通道…';
+  }
+
+  function closeSSE() {
+    if (reconnectTimer) { window.clearTimeout(reconnectTimer); reconnectTimer = null; }
+    if (es) {
+      try { es.close(); } catch (e) { /* 忽略 */ }
+      es = null;
+    }
+  }
+
+  function scheduleReconnect() {
+    if (state.exited) return;
+    if (reconnectTimer) return;
+    reconnectTimer = window.setTimeout(function () {
+      reconnectTimer = null;
+      if (!state.started || state.exited) return;
+      // 先确认 token 是否仍然有效，避免无效凭据下无限重连
+      var probe = state.health && state.health.auth_required
+        ? fetch('/api/peers', { headers: state.token ? { 'X-Landrop-Token': state.token } : {} }).then(function (r) {
+            if (r.status === 401) { closeSSE(); showAuthModal(); return false; }
+            return true;
+          }, function () { return true; })
+        : Promise.resolve(true);
+      probe.then(function (ok) {
+        if (ok && state.started) connectSSE();
+      });
+    }, 2500);
+  }
+
+  function exitApp() {
+    if (state.exited) return;
+    if (!window.confirm('退出 LanDrop？\n\n退出后本机服务将停止：其它设备无法访问本机，剪贴板也不再自动同步。')) return;
+    api('/api/shutdown', { method: 'POST' }).then(function () {
+      markExited();
+    }).catch(function (err) {
+      if (err && err.network) { markExited(); return; }
+      handleErr(err);
+    });
+  }
+
+  function markExited() {
+    state.exited = true;
+    closeSSE();
+    setSSE('offline');
+    if (dom.sseStatusText) dom.sseStatusText.textContent = '已退出';
+    if (dom.exitOverlay) dom.exitOverlay.classList.remove('hidden');
+  }
+
+  function connectSSE() {
+    closeSSE();
+    setSSE('connecting');
+    var url = '/api/events' + (state.token ? ('?token=' + encodeURIComponent(state.token)) : '');
+    try {
+      es = new EventSource(url);
+    } catch (e) {
+      setSSE('offline');
+      scheduleReconnect();
+      return;
+    }
+
+    es.onopen = function () {
+      var wasOpened = sseOpenedOnce;
+      sseOpenedOnce = true;
+      setSSE('online');
+      if (wasOpened) {
+        refreshAll().catch(function () { /* 忽略刷新失败 */ });
+      }
+    };
+    es.onerror = function () {
+      setSSE('offline');
+      scheduleReconnect();
+    };
+
+    es.addEventListener('message', function (ev) {
+      var msg = safeParse(ev.data);
+      if (!msg || !msg.id) return;
+      onIncomingMessage(msg);
+    });
+    es.addEventListener('peers', function (ev) {
+      var list = safeParse(ev.data);
+      if (!Array.isArray(list)) return;
+      var next = new Map();
+      list.forEach(function (p) { if (p && p.device_id) next.set(p.device_id, p); });
+      state.peers = next;
+      if (state.active !== MSG_GROUP && !state.peers.has(state.active)) state.active = MSG_GROUP;
+      updateHeader();
+      renderConvList();
+    });
+    es.addEventListener('peer_update', function (ev) {
+      var peer = safeParse(ev.data);
+      if (!peer || !peer.device_id) return;
+      state.peers.set(peer.device_id, peer);
+      updateHeader();
+      renderConvList();
+    });
+    es.addEventListener('file_ready', function (ev) {
+      var meta = safeParse(ev.data);
+      if (!meta || !meta.id) return;
+      onIncomingFile(meta);
+    });
+    es.addEventListener('file_deleted', function (ev) {
+      var data = safeParse(ev.data);
+      if (!data || !data.id) return;
+      state.files.delete(data.id);
+      if (state.fileTargets[data.id]) { delete state.fileTargets[data.id]; saveTargets(); }
+      renderFeed(false);
+      renderConvList();
+    });
+    es.addEventListener('config_change', function (ev) {
+      var data = safeParse(ev.data);
+      if (data && typeof data.auto_clipboard_sync === 'boolean') {
+        setClipboardEnabled(data.auto_clipboard_sync);
+      }
+    });
+  }
+
+  function safeParse(text) {
+    try { return text ? JSON.parse(text) : null; } catch (e) { return null; }
+  }
+
+  function onIncomingMessage(msg) {
+    var isNew = !state.messages.has(msg.id);
+    state.messages.set(msg.id, msg);
+    if (isNew && msg.from_id !== myId()) {
+      var primary;
+      if (msg.to_id && msg.to_id !== MSG_GROUP && msg.to_id !== msg.from_id) primary = msg.from_id;
+      else primary = MSG_GROUP;
+      if (primary === state.active && !document.hidden) {
+        // 正在查看，无需未读
+      } else {
+        state.unread[primary] = (state.unread[primary] || 0) + 1;
+      }
+      if (msg.kind === 'clipboard' && primary === state.active) {
+        // 剪贴板同步不弹出提示，避免打扰
+      }
+    }
+    scheduleLiveRender();
+  }
+
+  function onIncomingFile(meta) {
+    var isNew = !state.files.has(meta.id);
+    state.files.set(meta.id, meta);
+    if (isNew && meta.from_id && meta.from_id !== myId()) {
+      var to = (meta.to_id && meta.to_id !== MSG_GROUP) ? meta.to_id : '';
+      if (to) {
+        // 定向私聊文件：只计入对应私聊的未读，不污染群聊
+        if (state.peers.has(meta.from_id) && state.active !== meta.from_id) {
+          state.unread[meta.from_id] = (state.unread[meta.from_id] || 0) + 1;
+        }
+      } else if (state.active !== MSG_GROUP) {
+        state.unread[MSG_GROUP] = (state.unread[MSG_GROUP] || 0) + 1;
+      }
+      showToast('收到文件「' + meta.name + '」' + (meta.from_name ? '，来自 ' + meta.from_name : ''), 'success', 3000);
+    }
+    scheduleLiveRender();
+  }
+
+  /* ============================== 认证弹窗 ============================== */
+
+  function showAuthModal() {
+    if (!dom.authModal) return;
+    dom.authModal.classList.remove('hidden');
+    dom.authError.classList.add('hidden');
+    dom.pinInput.value = '';
+    window.setTimeout(function () { dom.pinInput.focus(); }, 30);
+  }
+
+  function hideAuthModal() {
+    dom.authModal.classList.add('hidden');
+    dom.authError.classList.add('hidden');
+  }
+
+  function setAuthError(text) {
+    dom.authError.textContent = text || '';
+    dom.authError.classList.toggle('hidden', !text);
+  }
+
+  function verifyToken(token) {
+    return fetch('/api/peers', { headers: token ? { 'X-Landrop-Token': token } : {} }).then(function (res) {
+      return res.ok;
+    }, function () { return false; });
+  }
+
+  function submitPin(e) {
+    e.preventDefault();
+    var pin = dom.pinInput.value.trim();
+    if (!pin) { setAuthError('请输入配对 PIN'); return; }
+    dom.authSubmitBtn.disabled = true;
+    dom.authSubmitBtn.textContent = '验证中…';
+    verifyToken(pin).then(function (ok) {
+      if (ok) {
+        saveToken(pin);
+        hideAuthModal();
+        return startApp();
+      }
+      setAuthError('PIN 不正确，请核对对方控制台里显示的 6 位配对码');
+      dom.pinInput.select();
+    }).then(function () {
+      dom.authSubmitBtn.disabled = false;
+      dom.authSubmitBtn.textContent = '进入';
+      dom.pinInput.focus();
+    });
+  }
+
+  /* ============================== 启动流程 ============================== */
+
+  function applyHealth(health) {
+    state.health = health;
+    document.title = 'LanDrop · ' + (health.device_name || '');
+    dom.localDeviceName.textContent = health.device_name || '未命名设备';
+    dom.localDeviceName.title = health.device_name || '';
+    dom.meAvatar.textContent = initialOf(health.device_name);
+    dom.meAvatar.style.background = GROUP_GRADIENT;
+
+    var lanUrl = health.lan_url || '';
+    if (lanUrl) {
+      dom.lanUrlText.textContent = lanUrl.replace(/^https?:\/\//, '');
+      dom.lanUrlChip.title = '点击复制局域网访问地址：' + lanUrl;
+    } else {
+      dom.lanUrlText.textContent = '127.0.0.1:' + (health.http_port || '');
+      dom.lanUrlChip.title = '未探测到局域网地址，点击复制本机地址';
+    }
+    setClipboardEnabled(!!health.auto_clipboard_sync);
+    dom.clipboardToggle.disabled = false;
+  }
+
+  function copyLanUrl() {
+    if (!state.health) return;
+    var url = state.health.lan_url || ('http://127.0.0.1:' + (state.health.http_port || 18080));
+    copyText(url).then(function (ok) {
+      showToast(ok ? ('已复制局域网地址：' + url) : '复制失败，请手动复制地址栏', ok ? 'success' : 'error', 2200);
+    });
+  }
+
+  function startApp() {
+    var already = state.started;
+    state.started = true;
+    ensureUploadZone();
+    if (already) {
+      return refreshAll(true).then(function () { connectSSE(); });
+    }
+    return refreshAll(true).then(function () {
+      connectSSE();
+      renderAll(true);
+      if (dom.messageInput) dom.messageInput.focus();
+    }).catch(function (err) {
+      handleErr(err);
+    });
+  }
+
+  function boot() {
+    cacheDom();
+    loadLocalState();
+    bindEvents();
+    setSSE('connecting');
+
+    // URL 里带 ?token= 时（控制台打印的免输链接），取出口令并清理地址栏
+    var params = new URLSearchParams(window.location.search);
+    var urlToken = params.get('token');
+    if (urlToken) {
+      saveToken(urlToken);
+      try { window.history.replaceState(null, '', window.location.pathname); } catch (e) { /* 忽略 */ }
+    }
+    // 支持 ?conv=<device_id> 直接打开某个会话（刷新后仍停留在当前聊天对象）
+    var convParam = params.get('conv');
+    if (convParam) state.active = convParam;
+
+    fetch('/api/health').then(function (res) { return res.json(); }).then(function (health) {
+      if (!health || !health.device_id) throw new Error('bad health');
+      applyHealth(health);
+      if (health.auth_required) {
+        if (!state.token) { setSSE('offline'); showAuthModal(); return; }
+        return verifyToken(state.token).then(function (ok) {
+          if (!ok) { saveToken(''); setSSE('offline'); showAuthModal(); return; }
+          return startApp();
+        });
+      }
+      return startApp();
+    }).catch(function () {
+      setSSE('offline');
+      showToast('无法连接 LanDrop 服务，请确认程序仍在运行后刷新页面', 'error', 4200);
+    });
+
+    // 周期刷新设备在线状态与时间显示（SSE 断线时也能兜底）
+    window.setInterval(function () {
+      if (!state.started || state.sseState !== 'online') return;
+      loadPeers().catch(function () { /* 忽略 */ });
+    }, 20000);
+
+    window.setInterval(function () {
+      if (!state.started) return;
+      renderConvList();
+    }, 30000);
+  }
+
+  /* ============================== DOM 缓存与事件绑定 ============================== */
+
+  function cacheDom() {
+    dom.meAvatar = $('me-avatar');
+    dom.localDeviceName = $('local-device-name');
+    dom.lanUrlChip = $('lan-url-chip');
+    dom.lanUrlText = $('lan-url-text');
+    dom.sseChip = $('sse-status-chip');
+    dom.sseDot = $('sse-dot');
+    dom.sseStatusText = $('sse-status-text');
+    dom.peerCountBadge = $('peer-count-badge');
+    dom.toggleManualPeerBtn = $('toggle-manual-peer-btn');
+    dom.refreshPeersBtn = $('refresh-peers-btn');
+    dom.exitAppBtn = $('exit-app-btn');
+    dom.exitOverlay = $('exit-overlay');
+    dom.manualPeerForm = $('manual-peer-form');
+    dom.manualPeerIp = $('manual-peer-ip');
+    dom.manualPeerPort = $('manual-peer-port');
+    dom.cancelManualPeerBtn = $('cancel-manual-peer-btn');
+    dom.submitManualPeerBtn = $('submit-manual-peer-btn');
+    dom.convList = $('conv-list');
+    dom.clipboardToggle = $('clipboard-toggle');
+    dom.pushClipboardBtn = $('push-clipboard-btn');
+    dom.chatPanel = $('chat-panel');
+    dom.chatAvatar = $('chat-avatar');
+    dom.chatTitle = $('chat-title');
+    dom.chatSubtitle = $('chat-subtitle');
+    dom.sendFileBtn = $('send-file-btn');
+    dom.feed = $('messages-feed');
+    dom.attachBtn = $('attach-btn');
+    dom.composerHint = $('composer-hint');
+    dom.charCount = $('message-char-count');
+    dom.messageInput = $('message-input');
+    dom.sendBtn = $('send-message-btn');
+    dom.dropOverlay = $('drop-overlay');
+    dom.dropHint = $('drop-hint');
+    dom.fileInput = $('file-input');
+    dom.authModal = $('auth-modal');
+    dom.authForm = $('auth-form');
+    dom.pinInput = $('pin-input');
+    dom.authError = $('auth-error');
+    dom.authSubmitBtn = $('auth-submit-btn');
+    dom.toastContainer = $('toast-container');
+  }
+
+  function bindEvents() {
+    dom.lanUrlChip.addEventListener('click', copyLanUrl);
+
+    // 「退出程序」仅在本机页面（回环地址）显示，避免远程设备误关本机服务
+    if (dom.exitAppBtn) {
+      var host = window.location.hostname;
+      var isLocalHost = host === '127.0.0.1' || host === 'localhost' || host === '::1' || host === '[::1]';
+      if (isLocalHost) dom.exitAppBtn.classList.remove('hidden');
+      dom.exitAppBtn.addEventListener('click', exitApp);
+    }
+
+    dom.toggleManualPeerBtn.addEventListener('click', function () {
+      if (dom.manualPeerForm.classList.contains('hidden')) showManualPeerForm();
+      else hideManualPeerForm();
+    });
+    dom.cancelManualPeerBtn.addEventListener('click', hideManualPeerForm);
+    dom.manualPeerForm.addEventListener('submit', submitManualPeer);
+
+    dom.refreshPeersBtn.addEventListener('click', function () {
+      if (dom.refreshPeersBtn.classList.contains('spin')) return;
+      dom.refreshPeersBtn.classList.add('spin');
+      loadPeers().then(function () {
+        renderFeed(false);
+        showToast('设备列表已刷新', 'info', 1500);
+      }).catch(handleErr).then(function () {
+        window.setTimeout(function () { dom.refreshPeersBtn.classList.remove('spin'); }, 350);
+      });
+    });
+
+    dom.convList.addEventListener('click', function (e) {
+      var btn = e.target.closest ? e.target.closest('.conv-item') : null;
+      if (!btn) return;
+      selectConv(btn.getAttribute('data-conv'));
+    });
+
+    dom.clipboardToggle.addEventListener('change', function () {
+      var want = !!dom.clipboardToggle.checked;
+      api('/api/clipboard/toggle', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ enabled: want })
+      }).then(function (data) {
+        var enabled = !!(data && data.auto_clipboard_sync);
+        setClipboardEnabled(enabled);
+        showToast(enabled ? '已开启自动同步剪贴板' : '已关闭自动同步剪贴板', 'info', 1800);
+      }).catch(function (err) {
+        setClipboardEnabled(!want);
+        handleErr(err);
+      });
+    });
+
+    dom.pushClipboardBtn.addEventListener('click', pushClipboard);
+
+    dom.attachBtn.addEventListener('click', function () { dom.fileInput.click(); });
+    dom.sendFileBtn.addEventListener('click', function () { dom.fileInput.click(); });
+    dom.fileInput.addEventListener('change', function () {
+      var files = dom.fileInput.files;
+      if (files && files.length) uploadFiles(files);
+      dom.fileInput.value = '';
+    });
+
+    dom.messageInput.addEventListener('input', function () {
+      autoResize();
+      updateComposerState();
+    });
+    dom.messageInput.addEventListener('keydown', function (e) {
+      if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && e.keyCode !== 229) {
+        e.preventDefault();
+        sendMessage();
+      }
+    });
+    dom.sendBtn.addEventListener('click', sendMessage);
+
+    dom.feed.addEventListener('click', function (e) {
+      var del = e.target.closest ? e.target.closest('[data-del-file]') : null;
+      if (del) {
+        e.preventDefault();
+        deleteFile(del.getAttribute('data-del-file'));
+        return;
+      }
+      var bubble = e.target.closest ? e.target.closest('[data-copy-msg]') : null;
+      if (bubble) {
+        var msg = state.messages.get(bubble.getAttribute('data-copy-msg'));
+        if (!msg) return;
+        copyText(msg.content).then(function (ok) {
+          showToast(ok ? '已复制到剪贴板' : '复制失败，请手动选择文字复制', ok ? 'success' : 'error', 1600);
+        });
+      }
+    });
+
+    // 拖拽文件到聊天区发送
+    window.addEventListener('dragenter', function (e) {
+      if (!dragHasFiles(e)) return;
+      e.preventDefault();
+      dragDepth++;
+      dom.dropOverlay.classList.add('show');
+    });
+    window.addEventListener('dragover', function (e) {
+      if (!dragHasFiles(e)) return;
+      e.preventDefault();
+      if (e.dataTransfer) e.dataTransfer.dropEffect = 'copy';
+    });
+    window.addEventListener('dragleave', function (e) {
+      if (!dragHasFiles(e)) return;
+      dragDepth = Math.max(0, dragDepth - 1);
+      if (dragDepth === 0) dom.dropOverlay.classList.remove('show');
+    });
+    window.addEventListener('drop', function (e) {
+      if (!dragHasFiles(e)) return;
+      e.preventDefault();
+      dragDepth = 0;
+      dom.dropOverlay.classList.remove('show');
+      var files = e.dataTransfer && e.dataTransfer.files;
+      if (files && files.length) uploadFiles(files);
+    });
+
+    dom.authForm.addEventListener('submit', submitPin);
+
+    // 回到窗口时清除当前会话未读角标
+    function clearActiveUnread() {
+      if (document.hidden) return;
+      if (state.unread[state.active]) {
+        state.unread[state.active] = 0;
+        renderConvList();
+      }
+    }
+    window.addEventListener('focus', clearActiveUnread);
+    document.addEventListener('visibilitychange', clearActiveUnread);
+  }
+
+  function dragHasFiles(e) {
+    var dt = e.dataTransfer;
+    if (!dt) return false;
+    var types = dt.types;
+    if (!types) return false;
+    for (var i = 0; i < types.length; i++) {
+      if (String(types[i]).toLowerCase() === 'files') return true;
+    }
+    return false;
+  }
+
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', boot);
+  } else {
+    boot();
+  }
+})();

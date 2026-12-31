@@ -1,0 +1,1256 @@
+//! 零外部依赖 HTTP/1.1 + SSE 服务器实现。
+
+use crate::clipboard::ClipboardBridge;
+use crate::config::AppConfig;
+use crate::discovery::DiscoveryService;
+use crate::protocol::{
+    local_ipv4_addrs, constant_time_eq, generate_id, json_escape, now_secs, parse_json, sha256_hex,
+    PeerInfo, SseEvent, TextMessage, APP_VERSION, PROTO_VERSION,
+};
+use crate::storage::Storage;
+use crate::transfer;
+use crate::web;
+
+use std::collections::BTreeMap;
+use std::fs::File;
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::Duration;
+
+const MAX_HEADER_COUNT: usize = 128;
+const MAX_REQUEST_LINE_BYTES: usize = 16 * 1024;
+const MAX_HEADER_LINE_BYTES: usize = 16 * 1024;
+const SSE_KEEPALIVE_SECS: u64 = 15;
+const STREAM_BUF_BYTES: usize = 64 * 1024;
+
+/// SSE 事件广播总线。
+///
+/// 使用无界通道而不是有界通道：有界通道在突发事件（例如短时间连续复制剪贴板、
+/// 批量文件到达）写满后会静默丢弃事件，导致界面「漏消息 / 漏文件」。
+/// 每个订阅者对应一条 SSE 连接，连接断开后发送失败会自动从列表里清理。
+pub struct EventHub {
+    subscribers: Mutex<Vec<Sender<SseEvent>>>,
+}
+
+impl EventHub {
+    pub fn new() -> Self {
+        Self {
+            subscribers: Mutex::new(Vec::new()),
+        }
+    }
+
+    pub fn subscribe(&self) -> Receiver<SseEvent> {
+        let (tx, rx) = mpsc::channel();
+        if let Ok(mut subs) = self.subscribers.lock() {
+            subs.push(tx);
+        }
+        rx
+    }
+
+    pub fn publish(&self, event: SseEvent) {
+        if let Ok(mut subs) = self.subscribers.lock() {
+            subs.retain(|tx| tx.send(event.clone()).is_ok());
+        }
+    }
+}
+
+impl Default for EventHub {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// 共享服务状态
+pub struct AppState {
+    pub config: AppConfig,
+    pub storage: Arc<Storage>,
+    pub discovery: Arc<DiscoveryService>,
+    pub clipboard: Arc<ClipboardBridge>,
+    pub events: Arc<EventHub>,
+}
+
+/// 启动 HTTP/1.1 + SSE 服务循环，支持 `shutdown` 标志优雅退出
+pub fn run_http_server(state: Arc<AppState>, listener: TcpListener, shutdown: Arc<AtomicBool>) {
+    let _ = listener.set_nonblocking(true);
+    while !shutdown.load(Ordering::Relaxed) {
+        match listener.accept() {
+            Ok((stream, _peer_addr)) => {
+                let _ = stream.set_nonblocking(false);
+                let _ = stream.set_nodelay(true);
+                let st = Arc::clone(&state);
+                thread::spawn(move || {
+                    handle_connection(st, stream);
+                });
+            }
+            Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
+                thread::sleep(Duration::from_millis(15));
+            }
+            Err(_) => {
+                thread::sleep(Duration::from_millis(15));
+            }
+        }
+    }
+}
+
+struct ParsedRequest {
+    method: String,
+    path: String,
+    query: BTreeMap<String, String>,
+    headers: BTreeMap<String, String>,
+}
+
+impl ParsedRequest {
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .get(&name.to_ascii_lowercase())
+            .map(|s| s.as_str())
+    }
+
+    fn content_length(&self) -> Option<u64> {
+        self.header("content-length")
+            .and_then(|v| v.trim().parse::<u64>().ok())
+    }
+
+    fn cookie(&self, name: &str) -> Option<String> {
+        let raw = self.header("cookie")?;
+        for part in raw.split(';') {
+            let trimmed = part.trim();
+            if let Some((k, v)) = trimmed.split_once('=') {
+                if k.trim() == name {
+                    return Some(percent_decode(v.trim()));
+                }
+            }
+        }
+        None
+    }
+
+    fn extract_token(&self) -> Option<String> {
+        if let Some(h) = self.header("x-landrop-token") {
+            let t = h.trim();
+            if !t.is_empty() {
+                return Some(t.to_string());
+            }
+        }
+        if let Some(c) = self.cookie("landrop_token") {
+            if !c.is_empty() {
+                return Some(c);
+            }
+        }
+        if let Some(q) = self.query.get("token") {
+            if !q.is_empty() {
+                return Some(q.clone());
+            }
+        }
+        None
+    }
+}
+
+fn read_line_limited<R: BufRead>(reader: &mut R, max_len: usize) -> io::Result<Option<String>> {
+    let mut buf = Vec::new();
+    let mut total = 0usize;
+    loop {
+        let available = reader.fill_buf()?;
+        if available.is_empty() {
+            if buf.is_empty() {
+                return Ok(None);
+            }
+            break;
+        }
+        if let Some(pos) = available.iter().position(|&b| b == b'\n') {
+            let take = pos + 1;
+            if total + take > max_len {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "http line too long",
+                ));
+            }
+            buf.extend_from_slice(&available[..take]);
+            reader.consume(take);
+            break;
+        } else {
+            let take = available.len();
+            if total + take > max_len {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "http line too long",
+                ));
+            }
+            buf.extend_from_slice(available);
+            reader.consume(take);
+            total += take;
+        }
+    }
+    let line = String::from_utf8_lossy(&buf);
+    Ok(Some(line.trim_end_matches(&['\r', '\n'][..]).to_string()))
+}
+
+fn parse_request_head<R: BufRead>(reader: &mut R) -> Result<Option<ParsedRequest>, String> {
+    let request_line = match read_line_limited(reader, MAX_REQUEST_LINE_BYTES) {
+        Ok(Some(l)) => l,
+        Ok(None) => return Ok(None),
+        Err(e) => return Err(format!("read request line failed: {e}")),
+    };
+    if request_line.is_empty() {
+        return Ok(None);
+    }
+
+    let mut parts = request_line.split_whitespace();
+    let method = parts
+        .next()
+        .ok_or_else(|| "missing http method".to_string())?
+        .to_ascii_uppercase();
+    let raw_target = parts
+        .next()
+        .ok_or_else(|| "missing request target".to_string())?;
+    let _version = parts.next().unwrap_or("HTTP/1.1");
+
+    let (raw_path, raw_query) = match raw_target.split_once('?') {
+        Some((p, q)) => (p, Some(q)),
+        None => (raw_target, None),
+    };
+
+    let path = raw_path.to_string();
+    let query = raw_query.map(parse_query_string).unwrap_or_default();
+
+    let mut headers = BTreeMap::new();
+    let mut count = 0usize;
+    loop {
+        let line = match read_line_limited(reader, MAX_HEADER_LINE_BYTES) {
+            Ok(Some(l)) => l,
+            Ok(None) => break,
+            Err(e) => return Err(format!("read header failed: {e}")),
+        };
+        if line.is_empty() {
+            break;
+        }
+        count += 1;
+        if count > MAX_HEADER_COUNT {
+            return Err("too many headers".to_string());
+        }
+        if let Some((name, val)) = line.split_once(':') {
+            headers.insert(name.trim().to_ascii_lowercase(), val.trim().to_string());
+        }
+    }
+
+    Ok(Some(ParsedRequest {
+        method,
+        path,
+        query,
+        headers,
+    }))
+}
+
+fn parse_query_string(raw: &str) -> BTreeMap<String, String> {
+    let mut map = BTreeMap::new();
+    for pair in raw.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        if let Some((k, v)) = pair.split_once('=') {
+            map.insert(percent_decode(k), percent_decode(v));
+        } else {
+            map.insert(percent_decode(pair), String::new());
+        }
+    }
+    map
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// 字节级 Percent-Decode，正确还原多字节 UTF-8
+pub fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        }
+        if bytes[i] == b'+' {
+            out.push(b' ');
+        } else {
+            out.push(bytes[i]);
+        }
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// RFC 5987 percent-encode，用于 `filename*=UTF-8''...`
+fn percent_encode_rfc5987(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for &b in input.as_bytes() {
+        if b.is_ascii_alphanumeric()
+            || matches!(
+                b,
+                b'!' | b'#' | b'$' | b'&' | b'+' | b'-' | b'.' | b'^' | b'_' | b'`' | b'|' | b'~'
+            )
+        {
+            out.push(b as char);
+        } else {
+            use std::fmt::Write;
+            let _ = write!(&mut out, "%{b:02X}");
+        }
+    }
+    out
+}
+
+/// 构造 `Content-Disposition` 中的 ASCII 兼容文件名
+fn ascii_fallback_filename(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    for ch in name.chars() {
+        if ch.is_ascii_graphic() && !matches!(ch, '"' | '\\' | ';' | '/' | ':') {
+            out.push(ch);
+        } else if ch == ' ' {
+            out.push(' ');
+        } else {
+            out.push('_');
+        }
+    }
+    let trimmed = out.trim();
+    if trimmed.is_empty() {
+        "download.bin".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn read_body_limited<R: BufRead>(
+    reader: &mut R,
+    content_length: u64,
+    max_bytes: u64,
+) -> Result<Vec<u8>, String> {
+    if content_length > max_bytes {
+        return Err("payload too large".to_string());
+    }
+    let mut body = Vec::with_capacity((content_length as usize).min(64 * 1024));
+    reader
+        .take(content_length)
+        .read_to_end(&mut body)
+        .map_err(|e| format!("failed to read request body: {e}"))?;
+    Ok(body)
+}
+
+fn write_response(
+    stream: &mut TcpStream,
+    status: &str,
+    content_type: &str,
+    extra_headers: &[(&str, &str)],
+    body: &[u8],
+) -> io::Result<()> {
+    let mut head = format!(
+        "HTTP/1.1 {status}\r\n\
+Content-Type: {content_type}\r\n\
+Content-Length: {}\r\n\
+X-Content-Type-Options: nosniff\r\n\
+Connection: close\r\n",
+        body.len()
+    );
+    for (k, v) in extra_headers {
+        head.push_str(k);
+        head.push_str(": ");
+        head.push_str(v);
+        head.push_str("\r\n");
+    }
+    head.push_str("\r\n");
+    stream.write_all(head.as_bytes())?;
+    if !body.is_empty() {
+        stream.write_all(body)?;
+    }
+    stream.flush()
+}
+
+fn write_json(stream: &mut TcpStream, status: &str, json: &str) -> io::Result<()> {
+    write_response(
+        stream,
+        status,
+        "application/json; charset=utf-8",
+        &[("Cache-Control", "no-store")],
+        json.as_bytes(),
+    )
+}
+
+fn write_error(stream: &mut TcpStream, status: &str, message: &str) -> io::Result<()> {
+    let body = format!("{{\"ok\":false,\"error\":{}}}", json_escape(message));
+    write_json(stream, status, &body)
+}
+
+fn auth_token(config: &AppConfig) -> Option<&str> {
+    if config.requires_auth() {
+        Some(config.pin.as_str())
+    } else {
+        None
+    }
+}
+
+fn is_public_route(method: &str, path: &str) -> bool {
+    method == "GET" && matches!(path, "/" | "/styles.css" | "/app.js" | "/api/health")
+}
+
+fn handle_connection(state: Arc<AppState>, stream: TcpStream) {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
+    // 本机回环连接才允许调用「退出程序」接口，防止同网段其它设备远程关闭本机服务
+    let from_loopback = stream
+        .peer_addr()
+        .map(|a| a.ip().is_loopback())
+        .unwrap_or(false);
+
+    let mut reader = BufReader::with_capacity(16 * 1024, stream);
+    let req = match parse_request_head(&mut reader) {
+        Ok(Some(r)) => r,
+        Ok(None) => return,
+        Err(e) => {
+            let _ = write_error(reader.get_mut(), "400 Bad Request", &e);
+            return;
+        }
+    };
+
+    // 界面「退出程序」：仅接受本机回环地址请求（不依赖是否开启 PIN 鉴权）
+    if req.method == "POST" && req.path == "/api/shutdown" {
+        if from_loopback {
+            let body = "{\"ok\":true,\"shutting_down\":true}";
+            let _ = write_json(reader.get_mut(), "200 OK", body);
+            crate::runtime::request_shutdown();
+        } else {
+            let _ = write_error(
+                reader.get_mut(),
+                "403 Forbidden",
+                "shutdown is only allowed from localhost",
+            );
+        }
+        return;
+    }
+
+    // 鉴权校验
+    if state.config.requires_auth() && !is_public_route(&req.method, &req.path) {
+        let authorized = req
+            .extract_token()
+            .map(|t| constant_time_eq(&t, &state.config.pin))
+            .unwrap_or(false);
+        if !authorized {
+            let _ = write_error(reader.get_mut(), "401 Unauthorized", "unauthorized");
+            return;
+        }
+    }
+
+    let method = req.method.as_str();
+    let path = req.path.as_str();
+
+    match (method, path) {
+        ("GET", "/") => {
+            let mut extra = Vec::new();
+            let cookie_val;
+            if state.config.requires_auth() {
+                if let Some(qtok) = req.query.get("token") {
+                    if constant_time_eq(qtok, &state.config.pin) {
+                        cookie_val = format!(
+                            "landrop_token={}; HttpOnly; SameSite=Lax; Path=/",
+                            state.config.pin
+                        );
+                        extra.push(("Set-Cookie", cookie_val.as_str()));
+                    }
+                }
+            }
+            let _ = write_response(
+                reader.get_mut(),
+                "200 OK",
+                "text/html; charset=utf-8",
+                &extra,
+                web::INDEX_HTML.as_bytes(),
+            );
+        }
+        ("GET", "/styles.css") => {
+            let _ = write_response(
+                reader.get_mut(),
+                "200 OK",
+                "text/css; charset=utf-8",
+                &[],
+                web::STYLES_CSS.as_bytes(),
+            );
+        }
+        ("GET", "/app.js") => {
+            let _ = write_response(
+                reader.get_mut(),
+                "200 OK",
+                "application/javascript; charset=utf-8",
+                &[],
+                web::APP_JS.as_bytes(),
+            );
+        }
+        ("GET", "/api/health") => {
+            // 附带本机局域网访问地址，供工作台展示「其它设备用这个地址访问」
+            let addrs = local_ipv4_addrs();
+            let lan_urls: Vec<String> = addrs
+                .iter()
+                .map(|ip| format!("\"http://{ip}:{}\"", state.config.http_port))
+                .collect();
+            let lan_url = addrs
+                .first()
+                .map(|ip| format!("\"http://{ip}:{}\"", state.config.http_port))
+                .unwrap_or_else(|| "null".to_string());
+            let body = format!(
+                "{{\"ok\":true,\"proto\":{},\"version\":{},\"device_id\":{},\"device_name\":{},\"http_port\":{},\"discovery_port\":{},\"room_code\":{},\"auth_required\":{},\"auto_clipboard_sync\":{},\"lan_url\":{},\"lan_urls\":[{}]}}",
+                json_escape(PROTO_VERSION),
+                json_escape(APP_VERSION),
+                json_escape(&state.config.device_id),
+                json_escape(&state.config.device_name),
+                state.config.http_port,
+                state.config.discovery_port,
+                json_escape(&state.config.room_code),
+                state.config.requires_auth(),
+                state.clipboard.is_enabled(),
+                lan_url,
+                lan_urls.join(","),
+            );
+            let _ = write_json(reader.get_mut(), "200 OK", &body);
+        }
+        ("GET", "/api/peers") => {
+            let peers = state.discovery.list_peers();
+            let items: Vec<String> = peers.iter().map(|p| p.to_json()).collect();
+            let body = format!("[{}]", items.join(","));
+            let _ = write_json(reader.get_mut(), "200 OK", &body);
+        }
+        ("POST", "/api/peers/manual") => {
+            handle_add_manual_peer(&state, &req, &mut reader);
+        }
+        ("GET", "/api/messages") => {
+            let msgs = state.storage.list_messages();
+            let items: Vec<String> = msgs.iter().map(|m| m.to_json()).collect();
+            let body = format!("[{}]", items.join(","));
+            let _ = write_json(reader.get_mut(), "200 OK", &body);
+        }
+        ("POST", "/api/messages") => {
+            handle_post_message(&state, &req, &mut reader);
+        }
+        ("POST", "/api/messages/ingest") => {
+            handle_ingest_message(&state, &req, &mut reader);
+        }
+        ("POST", "/api/clipboard/push") => {
+            handle_clipboard_push(&state, &req, &mut reader);
+        }
+        ("GET", "/api/clipboard/current") => {
+            let body = match state.storage.get_latest_clipboard() {
+                Some(m) => m.to_json(),
+                None => "null".to_string(),
+            };
+            let _ = write_json(reader.get_mut(), "200 OK", &body);
+        }
+        ("POST", "/api/clipboard/toggle") => {
+            handle_clipboard_toggle(&state, &req, &mut reader);
+        }
+        ("GET", "/api/files") => {
+            let files = state.storage.list_files();
+            let items: Vec<String> = files.iter().map(|f| f.to_json()).collect();
+            let body = format!("[{}]", items.join(","));
+            let _ = write_json(reader.get_mut(), "200 OK", &body);
+        }
+        ("POST", "/api/files/upload") => {
+            handle_file_upload(&state, &req, &mut reader);
+        }
+        ("GET", "/api/events") => {
+            handle_sse(&state, reader.get_mut());
+        }
+        ("GET", p) if p.starts_with("/api/files/") && p.ends_with("/download") => {
+            let raw_id = &p["/api/files/".len()..p.len() - "/download".len()];
+            let id = percent_decode(raw_id);
+            handle_file_download(&state, &id, reader.get_mut());
+        }
+        ("DELETE", p) if p.starts_with("/api/files/") => {
+            let raw_id = &p["/api/files/".len()..];
+            let id = percent_decode(raw_id);
+            handle_file_delete(&state, &id, reader.get_mut());
+        }
+        _ => {
+            let _ = write_error(reader.get_mut(), "404 Not Found", "not found");
+        }
+    }
+}
+
+fn handle_add_manual_peer(
+    state: &Arc<AppState>,
+    req: &ParsedRequest,
+    reader: &mut BufReader<TcpStream>,
+) {
+    let cl = req.content_length().unwrap_or(0);
+    let body = match read_body_limited(reader, cl, 64 * 1024) {
+        Ok(b) => b,
+        Err(e) => {
+            let _ = write_error(reader.get_mut(), "413 Payload Too Large", &e);
+            return;
+        }
+    };
+    let text = String::from_utf8_lossy(&body);
+    let json = match parse_json(&text) {
+        Ok(v) => v,
+        Err(e) => {
+            let _ = write_error(reader.get_mut(), "400 Bad Request", &e);
+            return;
+        }
+    };
+    let ip = json
+        .get("ip")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or("");
+    if ip.is_empty() {
+        let _ = write_error(reader.get_mut(), "400 Bad Request", "missing ip");
+        return;
+    }
+    let port = json
+        .get("http_port")
+        .and_then(|v| v.as_u16())
+        .or_else(|| json.get("port").and_then(|v| v.as_u16()))
+        .unwrap_or(state.config.http_port);
+    let user_name = json
+        .get("name")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string());
+
+    // 探测对端 /api/health：拿到真实 device_id 与显示名后登记，
+    // 这样手动添加（UDP 广播被拦截）时，消息/文件的 from_id、to_id 也能与本机会话 ID 对齐。
+    let probe = transfer::probe_peer_health(ip, port).ok();
+    let probed_id = probe
+        .as_ref()
+        .map(|p| p.device_id.clone())
+        .filter(|s| !s.trim().is_empty());
+    let probed_name = probe
+        .as_ref()
+        .map(|p| p.name.clone())
+        .filter(|s| !s.is_empty() && s != "unknown");
+    let final_name = user_name.or(probed_name);
+
+    match state
+        .discovery
+        .add_manual_peer_with_id(ip, port, final_name, probed_id.as_deref())
+    {
+        Ok(peer) => {
+            state
+                .events
+                .publish(SseEvent::new("peer_update", peer.to_json()));
+            let _ = write_json(reader.get_mut(), "200 OK", &peer.to_json());
+        }
+        Err(e) => {
+            let _ = write_error(reader.get_mut(), "400 Bad Request", &e);
+        }
+    }
+}
+
+fn resolve_target_peers(state: &AppState, to_id: &str) -> Vec<PeerInfo> {
+    if to_id == "all" || to_id.is_empty() {
+        state.discovery.online_peers()
+    } else if to_id == state.config.device_id {
+        Vec::new()
+    } else {
+        state.discovery.find_peer(to_id).into_iter().collect()
+    }
+}
+
+fn handle_post_message(
+    state: &Arc<AppState>,
+    req: &ParsedRequest,
+    reader: &mut BufReader<TcpStream>,
+) {
+    let max_body = (state.config.max_clipboard_bytes as u64).max(1024 * 1024) + 65536;
+    let cl = req.content_length().unwrap_or(0);
+    let body = match read_body_limited(reader, cl, max_body) {
+        Ok(b) => b,
+        Err(e) => {
+            let _ = write_error(reader.get_mut(), "413 Payload Too Large", &e);
+            return;
+        }
+    };
+    let text = String::from_utf8_lossy(&body);
+    let json = match parse_json(&text) {
+        Ok(v) => v,
+        Err(e) => {
+            let _ = write_error(reader.get_mut(), "400 Bad Request", &e);
+            return;
+        }
+    };
+    let content = match json.get("content").and_then(|v| v.as_str()) {
+        Some(s) if !s.is_empty() => s.to_string(),
+        _ => {
+            let _ = write_error(reader.get_mut(), "400 Bad Request", "content is required");
+            return;
+        }
+    };
+    if content.len() > state.config.max_clipboard_bytes {
+        let _ = write_error(
+            reader.get_mut(),
+            "413 Payload Too Large",
+            "content exceeds max_clipboard_bytes",
+        );
+        return;
+    }
+
+    let to_id = json
+        .get("to_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("all")
+        .to_string();
+    let kind = match json.get("kind").and_then(|v| v.as_str()) {
+        Some("clipboard") => "clipboard".to_string(),
+        _ => "text".to_string(),
+    };
+
+    let msg = TextMessage {
+        id: generate_id("msg"),
+        from_id: state.config.device_id.clone(),
+        from_name: state.config.device_name.clone(),
+        to_id: to_id.clone(),
+        sha256: sha256_hex(content.as_bytes()),
+        content,
+        kind: kind.clone(),
+        ts: now_secs(),
+    };
+
+    state.storage.add_message(msg.clone());
+    state.events.publish(SseEvent::new("message", msg.to_json()));
+    if kind == "clipboard" {
+        state
+            .events
+            .publish(SseEvent::new("clipboard", msg.to_json()));
+    }
+
+    let targets = resolve_target_peers(state, &to_id);
+    let target_count = targets.len();
+    if !targets.is_empty() {
+        let msg_for_push = msg.clone();
+        let token = auth_token(&state.config).map(|s| s.to_string());
+        thread::spawn(move || {
+            for peer in targets {
+                let _ = transfer::push_message_to_peer(&peer, &msg_for_push, token.as_deref());
+            }
+        });
+    }
+
+    let resp = format!(
+        "{{\"ok\":true,\"message\":{},\"queued_peers\":{}}}",
+        msg.to_json(),
+        target_count
+    );
+    let _ = write_json(reader.get_mut(), "200 OK", &resp);
+}
+
+fn handle_ingest_message(
+    state: &Arc<AppState>,
+    req: &ParsedRequest,
+    reader: &mut BufReader<TcpStream>,
+) {
+    let max_body = (state.config.max_clipboard_bytes as u64).max(1024 * 1024) + 65536;
+    let cl = req.content_length().unwrap_or(0);
+    let body = match read_body_limited(reader, cl, max_body) {
+        Ok(b) => b,
+        Err(e) => {
+            let _ = write_error(reader.get_mut(), "413 Payload Too Large", &e);
+            return;
+        }
+    };
+    let text = String::from_utf8_lossy(&body);
+    let json = match parse_json(&text) {
+        Ok(v) => v,
+        Err(e) => {
+            let _ = write_error(reader.get_mut(), "400 Bad Request", &e);
+            return;
+        }
+    };
+    let content = match json.get("content").and_then(|v| v.as_str()) {
+        Some(s) => s.to_string(),
+        None => {
+            let _ = write_error(reader.get_mut(), "400 Bad Request", "content is required");
+            return;
+        }
+    };
+    if content.len() > state.config.max_clipboard_bytes {
+        let _ = write_error(
+            reader.get_mut(),
+            "413 Payload Too Large",
+            "content exceeds max_clipboard_bytes",
+        );
+        return;
+    }
+
+    let id = json
+        .get("id")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| generate_id("msg"));
+    let from_id = json
+        .get("from_id")
+        .and_then(|v| v.as_str())
+        .unwrap_or("unknown")
+        .to_string();
+    let from_name = json
+        .get("from_name")
+        .and_then(|v| v.as_str())
+        .unwrap_or("peer")
+        .to_string();
+    let to_id = json
+        .get("to_id")
+        .and_then(|v| v.as_str())
+        .unwrap_or("all")
+        .to_string();
+    let kind = match json.get("kind").and_then(|v| v.as_str()) {
+        Some("clipboard") => "clipboard".to_string(),
+        _ => "text".to_string(),
+    };
+    let sha256 = json
+        .get("sha256")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| sha256_hex(content.as_bytes()));
+    let ts = json
+        .get("ts")
+        .and_then(|v| v.as_u64())
+        .unwrap_or_else(now_secs);
+
+    // 去重检查：按消息 ID 去重
+    let existing = state.storage.list_messages();
+    if existing.iter().any(|m| m.id == id) {
+        let _ = write_json(reader.get_mut(), "200 OK", "{\"ok\":true,\"deduped\":true}");
+        return;
+    }
+
+    let msg = TextMessage {
+        id,
+        from_id,
+        from_name,
+        to_id,
+        content,
+        kind: kind.clone(),
+        sha256,
+        ts,
+    };
+
+    state.storage.add_message(msg.clone());
+    state.events.publish(SseEvent::new("message", msg.to_json()));
+    if kind == "clipboard" {
+        let _ = state.clipboard.apply_remote(&msg.content, &msg.sha256);
+        state
+            .events
+            .publish(SseEvent::new("clipboard", msg.to_json()));
+    }
+
+    let resp = format!("{{\"ok\":true,\"deduped\":false,\"message\":{}}}", msg.to_json());
+    let _ = write_json(reader.get_mut(), "200 OK", &resp);
+}
+
+fn handle_clipboard_push(
+    state: &Arc<AppState>,
+    req: &ParsedRequest,
+    reader: &mut BufReader<TcpStream>,
+) {
+    let cl = req.content_length().unwrap_or(0);
+    let body = if cl > 0 {
+        match read_body_limited(reader, cl, 64 * 1024) {
+            Ok(b) => b,
+            Err(e) => {
+                let _ = write_error(reader.get_mut(), "413 Payload Too Large", &e);
+                return;
+            }
+        }
+    } else {
+        Vec::new()
+    };
+
+    let to_id = if !body.is_empty() {
+        let text = String::from_utf8_lossy(&body);
+        parse_json(&text)
+            .ok()
+            .and_then(|v| {
+                v.get("to_id")
+                    .and_then(|x| x.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.to_string())
+            })
+            .unwrap_or_else(|| "all".to_string())
+    } else {
+        "all".to_string()
+    };
+
+    let content = match state.clipboard.read_current() {
+        Ok(Some(c)) if !c.is_empty() => c,
+        Ok(_) => {
+            let _ = write_error(reader.get_mut(), "400 Bad Request", "clipboard is empty");
+            return;
+        }
+        Err(e) => {
+            let _ = write_error(reader.get_mut(), "500 Internal Server Error", &e);
+            return;
+        }
+    };
+
+    if content.len() > state.config.max_clipboard_bytes {
+        let _ = write_error(
+            reader.get_mut(),
+            "413 Payload Too Large",
+            "clipboard exceeds max_clipboard_bytes",
+        );
+        return;
+    }
+
+    let sha256 = sha256_hex(content.as_bytes());
+    let msg = TextMessage {
+        id: generate_id("clip"),
+        from_id: state.config.device_id.clone(),
+        from_name: state.config.device_name.clone(),
+        to_id: to_id.clone(),
+        content: content.clone(),
+        kind: "clipboard".to_string(),
+        sha256: sha256.clone(),
+        ts: now_secs(),
+    };
+
+    state.storage.add_message(msg.clone());
+    state.events.publish(SseEvent::new("message", msg.to_json()));
+    state
+        .events
+        .publish(SseEvent::new("clipboard", msg.to_json()));
+
+    let targets = resolve_target_peers(state, &to_id);
+    let target_count = targets.len();
+    if !targets.is_empty() {
+        let from_id = state.config.device_id.clone();
+        let from_name = state.config.device_name.clone();
+        let token = auth_token(&state.config).map(|s| s.to_string());
+        thread::spawn(move || {
+            for peer in targets {
+                let _ = transfer::push_clipboard_to_peer(
+                    &peer,
+                    &content,
+                    &from_id,
+                    &from_name,
+                    &sha256,
+                    token.as_deref(),
+                );
+            }
+        });
+    }
+
+    let resp = format!(
+        "{{\"ok\":true,\"message\":{},\"queued_peers\":{}}}",
+        msg.to_json(),
+        target_count
+    );
+    let _ = write_json(reader.get_mut(), "200 OK", &resp);
+}
+
+fn handle_clipboard_toggle(
+    state: &Arc<AppState>,
+    req: &ParsedRequest,
+    reader: &mut BufReader<TcpStream>,
+) {
+    let cl = req.content_length().unwrap_or(0);
+    let body = if cl > 0 {
+        match read_body_limited(reader, cl, 16 * 1024) {
+            Ok(b) => b,
+            Err(e) => {
+                let _ = write_error(reader.get_mut(), "413 Payload Too Large", &e);
+                return;
+            }
+        }
+    } else {
+        Vec::new()
+    };
+
+    let desired = if !body.is_empty() {
+        let text = String::from_utf8_lossy(&body);
+        parse_json(&text)
+            .ok()
+            .and_then(|v| v.get("enabled").and_then(|b| b.as_bool()))
+    } else {
+        None
+    };
+
+    let new_enabled = desired.unwrap_or_else(|| !state.clipboard.is_enabled());
+    state.clipboard.set_enabled(new_enabled);
+
+    let payload = format!("{{\"auto_clipboard_sync\":{new_enabled}}}");
+    state.events.publish(SseEvent::new("config_change", &payload));
+    let resp = format!("{{\"ok\":true,\"auto_clipboard_sync\":{new_enabled}}}");
+    let _ = write_json(reader.get_mut(), "200 OK", &resp);
+}
+
+fn handle_file_upload(
+    state: &Arc<AppState>,
+    req: &ParsedRequest,
+    reader: &mut BufReader<TcpStream>,
+) {
+    let content_length = match req.content_length() {
+        Some(len) => len,
+        None => {
+            let _ = write_error(
+                reader.get_mut(),
+                "411 Length Required",
+                "missing Content-Length header",
+            );
+            return;
+        }
+    };
+    if content_length > state.config.max_file_bytes {
+        let _ = write_error(
+            reader.get_mut(),
+            "413 Payload Too Large",
+            "file exceeds max_file_bytes",
+        );
+        return;
+    }
+
+    let original_name = req
+        .header("x-filename")
+        .map(percent_decode)
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "upload.bin".to_string());
+    let from_id = req
+        .header("x-from-id")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| state.config.device_id.clone());
+    let from_name = req
+        .header("x-from-name")
+        .map(percent_decode)
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| state.config.device_name.clone());
+    let expected_sha256 = req
+        .header("x-sha256")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let target_peer = req
+        .header("x-target-peer")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let is_relay = req
+        .header("x-landrop-relay")
+        .map(|s| s.trim() == "1")
+        .unwrap_or(false);
+
+    // 定向私聊标记（空 = 群聊广播）：
+    // - 本机上传：目标为具体设备时记录该对端 ID，"all"/未指定视为群聊；
+    // - 中继接收：读取中继请求的 `X-Private-To`，即本机 device_id。
+    let to_id = if is_relay {
+        req.header("x-private-to")
+            .map(percent_decode)
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default()
+    } else {
+        match target_peer.as_deref() {
+            Some(t) if !t.eq_ignore_ascii_case("all") => t.to_string(),
+            _ => String::new(),
+        }
+    };
+
+    let mut body_reader = (&mut *reader).take(content_length);
+    let meta = match state.storage.save_stream(
+        &original_name,
+        content_length,
+        &mut body_reader,
+        &from_id,
+        &from_name,
+        &to_id,
+        expected_sha256.as_deref(),
+    ) {
+        Ok(m) => m,
+        Err(e) => {
+            let _ = write_error(reader.get_mut(), "400 Bad Request", &e);
+            return;
+        }
+    };
+
+    state
+        .events
+        .publish(SseEvent::new("file_ready", meta.to_json()));
+
+    if !is_relay {
+        if let Some(target) = target_peer {
+            let targets = resolve_target_peers(state, &target);
+            if !targets.is_empty() {
+                if let Some((saved_meta, saved_path)) = state.storage.get_file(&meta.id) {
+                    let from_id_push = state.config.device_id.clone();
+                    let from_name_push = state.config.device_name.clone();
+                    let private_to = if saved_meta.is_private() {
+                        Some(saved_meta.to_id.clone())
+                    } else {
+                        None
+                    };
+                    let token = auth_token(&state.config).map(|s| s.to_string());
+                    thread::spawn(move || {
+                        for peer in targets {
+                            let _ = transfer::push_file_to_peer(
+                                &peer,
+                                &saved_path,
+                                &saved_meta.name,
+                                &from_id_push,
+                                &from_name_push,
+                                &saved_meta.sha256,
+                                token.as_deref(),
+                                private_to.as_deref(),
+                            );
+                        }
+                    });
+                }
+            }
+        }
+    }
+
+    let _ = write_json(reader.get_mut(), "200 OK", &meta.to_json());
+}
+
+fn handle_file_download(state: &Arc<AppState>, id: &str, stream: &mut TcpStream) {
+    let (meta, path) = match state.storage.get_file(id) {
+        Some(pair) => pair,
+        None => {
+            let _ = write_error(stream, "404 Not Found", "file not found");
+            return;
+        }
+    };
+    let mut file = match File::open(&path) {
+        Ok(f) => f,
+        Err(_) => {
+            let _ = write_error(stream, "404 Not Found", "file missing on disk");
+            return;
+        }
+    };
+    let file_len = file.metadata().map(|m| m.len()).unwrap_or(meta.size);
+    let content_type = if meta.mime.trim().is_empty() {
+        "application/octet-stream"
+    } else {
+        meta.mime.as_str()
+    };
+    let fallback = ascii_fallback_filename(&meta.name);
+    let encoded = percent_encode_rfc5987(&meta.name);
+    let disposition = format!("attachment; filename=\"{fallback}\"; filename*=UTF-8''{encoded}");
+
+    let header = format!(
+        "HTTP/1.1 200 OK\r\n\
+Content-Type: {content_type}\r\n\
+Content-Length: {file_len}\r\n\
+Content-Disposition: {disposition}\r\n\
+X-Content-Type-Options: nosniff\r\n\
+Cache-Control: no-store\r\n\
+Connection: close\r\n\
+\r\n"
+    );
+    if stream.write_all(header.as_bytes()).is_err() {
+        return;
+    }
+
+    let mut buf = vec![0u8; STREAM_BUF_BYTES];
+    loop {
+        match file.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                if stream.write_all(&buf[..n]).is_err() {
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    let _ = stream.flush();
+}
+
+fn handle_file_delete(state: &Arc<AppState>, id: &str, stream: &mut TcpStream) {
+    match state.storage.delete_file(id, true) {
+        Ok(deleted) => {
+            if deleted {
+                let payload = format!("{{\"id\":{}}}", json_escape(id));
+                state.events.publish(SseEvent::new("file_deleted", &payload));
+            }
+            let resp = format!("{{\"deleted\":{deleted}}}");
+            let _ = write_json(stream, "200 OK", &resp);
+        }
+        Err(e) => {
+            let _ = write_error(stream, "500 Internal Server Error", &e);
+        }
+    }
+}
+
+fn handle_sse(state: &Arc<AppState>, stream: &mut TcpStream) {
+    let header = "HTTP/1.1 200 OK\r\n\
+Content-Type: text/event-stream; charset=utf-8\r\n\
+Cache-Control: no-cache\r\n\
+Connection: keep-alive\r\n\
+X-Accel-Buffering: no\r\n\
+X-Content-Type-Options: nosniff\r\n\
+\r\n\
+: connected\n\n";
+    if stream.write_all(header.as_bytes()).is_err() || stream.flush().is_err() {
+        return;
+    }
+
+    let rx = state.events.subscribe();
+    loop {
+        match rx.recv_timeout(Duration::from_secs(SSE_KEEPALIVE_SECS)) {
+            Ok(ev) => {
+                let payload = ev.format_sse();
+                if stream.write_all(payload.as_bytes()).is_err() || stream.flush().is_err() {
+                    break;
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                if stream.write_all(b": ping\n\n").is_err() || stream.flush().is_err() {
+                    break;
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn percent_decode_utf8_works() {
+        let encoded = "%E4%BD%A0%E5%A5%BD%20LanDrop%21.txt";
+        assert_eq!(percent_decode(encoded), "你好 LanDrop!.txt");
+    }
+
+    #[test]
+    fn parse_request_preserves_buffered_body() {
+        let raw = b"POST /api/messages HTTP/1.1\r\nHost: localhost\r\nContent-Length: 13\r\n\r\nhello world!!";
+        let mut reader = BufReader::new(&raw[..]);
+        let req = parse_request_head(&mut reader).unwrap().unwrap();
+        assert_eq!(req.method, "POST");
+        assert_eq!(req.path, "/api/messages");
+        assert_eq!(req.content_length(), Some(13));
+        let body = read_body_limited(&mut reader, 13, 1024).unwrap();
+        assert_eq!(body, b"hello world!!");
+    }
+
+    #[test]
+    fn event_hub_publishes_and_drops_disconnected() {
+        let hub = EventHub::new();
+        let rx1 = hub.subscribe();
+        let rx2 = hub.subscribe();
+        drop(rx2);
+        hub.publish(SseEvent::new("message", "{\"ok\":true}"));
+        let ev = rx1.try_recv().unwrap();
+        assert_eq!(ev.event, "message");
+        assert_eq!(hub.subscribers.lock().unwrap().len(), 1);
+    }
+}

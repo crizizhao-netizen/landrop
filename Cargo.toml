@@ -1,0 +1,21 @@
+[package]
+name = "landrop"
+version = "0.1.1"
+edition = "2021"
+description = "Zero-login LAN clipboard sync and file transfer tool with embedded Web UI"
+license = "MIT"
+
+[[bin]]
+name = "landrop"
+path = "src/main.rs"
+
+# 无控制台窗口版本（Windows GUI 子系统）：双击直接弹出聊天窗口，不出现黑窗
+[[bin]]
+name = "landropw"
+path = "src/bin/landropw.rs"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true
